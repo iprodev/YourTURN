@@ -110,8 +110,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// YourTURN itself, including the Android bridge (`yourturn_android`).
 fn is_own_target(target: &str) -> bool {
-    target == "yourturn" || target.starts_with("yourturn::")
+    target.starts_with("yourturn")
 }
 
 /// The STUN/TURN protocol libraries; their warnings are relevant to users.
@@ -199,6 +200,7 @@ mod tests {
         init(false, false);
         let before = generation();
         log::info!("hello from test");
+        log::info!(target: "yourturn_android", "from the android bridge");
         log::info!(target: "turn::server", "noisy library info");
         log::warn!(target: "turn::server", "library warning");
         log::warn!(target: "winit::platform", "windowing noise");
@@ -206,6 +208,7 @@ mod tests {
         assert!(generation > before);
         let text: Vec<_> = lines.iter().map(|l| l.message.as_str()).collect();
         assert!(text.contains(&"hello from test"));
+        assert!(text.contains(&"from the android bridge"));
         assert!(!text.iter().any(|t| t.contains("noisy library info")));
         assert!(!text.iter().any(|t| t.contains("windowing noise")));
         assert!(text.contains(&"[turn] library warning"));

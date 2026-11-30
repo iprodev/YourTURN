@@ -15,6 +15,10 @@ keywords = ["turn", "stun", "webrtc", "nat-traversal", "relay"]
 categories = ["network-programming", "command-line-utilities", "gui"]
 publish = false
 
+[workspace]
+# The Android app's native library (JNI bridge) lives in android/native.
+members = ["android/native"]
+
 [features]
 default = ["gui"]
 # The desktop GUI. Disable it (`--no-default-features`) for a headless, CLI-only build

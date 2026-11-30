@@ -1,6 +1,6 @@
 # راهنمای فارسی YourTURN
 
-YourTURN یک سرور TURN/STUN مستقل برای WebRTC است: یک فایل اجرایی کوچک که با دابل‌کلیک یک برنامهٔ گرافیکی ساده باز می‌کند و از ترمینال هم به‌عنوان ابزار خط فرمان (CLI) کار می‌کند. کاربر نهایی به هیچ نصب، کتابخانه یا تنظیم اضافه‌ای نیاز ندارد.
+YourTURN یک سرور TURN/STUN مستقل برای WebRTC است. روی ویندوز، مک و لینوکس یک فایل اجرایی کوچک است که با دابل‌کلیک برنامهٔ گرافیکی را باز می‌کند و از ترمینال هم به‌عنوان ابزار خط فرمان (CLI) کار می‌کند. روی اندروید هم یک اپ است که سرور را با سرویس پس‌زمینه روشن نگه می‌دارد. کاربر نهایی به هیچ نصب، کتابخانه یا تنظیم اضافه‌ای نیاز ندارد.
 
 این راهنما توضیح می‌دهد پروژه را چطور **بسازید**، چطور **تست کنید** و چطور **نسخهٔ جدید منتشر کنید**.
 
@@ -14,6 +14,8 @@ YourTURN یک سرور TURN/STUN مستقل برای WebRTC است: یک فای�
 |---|---|
 | Rust نسخهٔ 1.95 یا جدیدتر | نصب از [rustup.rs](https://rustup.rs) |
 | Git | برای کلون و انتشار نسخه |
+| فقط برای اندروید: JDK 17 یا جدیدتر (21 پیشنهادی)، Android SDK و NDK | ساده‌ترین راه نصب Android Studio است |
+| فقط برای اندروید: targetهای اندروید Rust و cargo-ndk | دستورهایش در بخش «ساخت اپ اندروید» آمده |
 
 روی هیچ سیستم‌عاملی کتابخانهٔ سیستمی اضافه لازم نیست؛ همهٔ وابستگی‌ها از crates.io دانلود و کامپایل می‌شوند.
 
@@ -70,7 +72,7 @@ cargo build --release --no-default-features --target x86_64-unknown-linux-musl
 cargo run --release
 ```
 
-یا فایل ساخته‌شده را دابل‌کلیک کنید. دکمهٔ **Turn ON** سرور را روشن می‌کند و اطلاعات اتصال (آدرس TURN و STUN، نام کاربری، رمز، JSON مربوط به `iceServers` و کد جاوااسکریپت) با یک کلیک کپی می‌شوند. تنظیمات فقط وقتی سرور خاموش است قابل ویرایش‌اند و هنگام روشن کردن ذخیره می‌شوند.
+یا فایل ساخته‌شده را دابل‌کلیک کنید. دکمهٔ گرد بزرگ سرور را روشن و خاموش می‌کند. زیرش زمان روشن بودن، تعداد جلسه‌های فعال و حجم ترافیک دیده می‌شود. اطلاعات اتصال (آدرس TURN و STUN، نام کاربری، رمز، JSON مربوط به `iceServers` و کد جاوااسکریپت) با یک کلیک کپی می‌شوند. از نوار پایین بین **Home**، **Settings** و **Logs** جابه‌جا می‌شوید. تنظیمات فقط وقتی سرور خاموش است قابل ویرایش‌اند و خودکار ذخیره می‌شوند. ظاهر برنامه از حالت روشن/تیرهٔ سیستم پیروی می‌کند.
 
 ### خط فرمان
 
@@ -88,6 +90,86 @@ yourturn --help                         # راهنمای کامل
 همهٔ گزینه‌های سرور با متغیر محیطی هم قابل تنظیم‌اند؛ مثلاً `YOURTURN_PORT` و `YOURTURN_PASSWORD`. فهرست کامل در [README](../README.md#using-the-command-line) آمده است.
 
 > **نکتهٔ ویندوز:** `YourTURN.exe` برنامهٔ پنجره‌ای است و ترمینال منتظر پایانش نمی‌ماند. برای ترمینال، اسکریپت و سرویس از `yourturn-cli.exe` استفاده کنید.
+
+---
+
+## ۳-ب. ساخت اپ اندروید
+
+اپ اندروید از همان موتور Rust استفاده می‌کند. موتور به یک کتابخانهٔ native (`libyourturn_android.so`) کامپایل می‌شود و رابط کاربری با Kotlin و Jetpack Compose نوشته شده است.
+
+### پیش‌نیازها (یک بار)
+
+```sh
+# targetهای اندروید برای Rust
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
+# ابزار ساخت کتابخانهٔ اندروید
+cargo install cargo-ndk
+```
+
+Android SDK و NDK را از Android Studio نصب کنید (**SDK Manager ← SDK Tools ← NDK**). اگر از خط فرمان کار می‌کنید، متغیر `ANDROID_HOME` باید به پوشهٔ SDK اشاره کند.
+
+### ساخت
+
+```sh
+cd android
+./gradlew assembleDebug        # ویندوز: gradlew.bat assembleDebug
+```
+
+Gradle خودش اول موتور Rust را برای سه معماری (arm64-v8a، armeabi-v7a، x86_64) می‌سازد و بعد APK را. خروجی:
+
+```
+android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+نصب روی گوشیِ وصل به کامپیوتر:
+
+```sh
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+پوشهٔ `android` را می‌توانید مستقیم در Android Studio باز کنید. اگر کتابخانهٔ Rust تغییری نکرده، با `-PskipRust` ساختش را رد کنید تا Build سریع‌تر شود.
+
+### رفتار اپ روی گوشی
+
+- با روشن کردن سرور یک **سرویس پیش‌زمینه (Foreground Service)** شروع می‌شود و سرور حتی با صفحهٔ خاموش یا بسته بودن اپ هم روشن می‌ماند. یک اعلان ثابت آدرس، تعداد جلسه‌ها و ترافیک را نشان می‌دهد و دکمهٔ **Turn off** دارد.
+- اگر IP گوشی عوض شود (مثلاً بعد از وصل شدن دوبارهٔ Wi-Fi)، سرور خودکار روی آدرس جدید دوباره روشن می‌شود، مگر اینکه در تنظیمات IP ثابت گذاشته باشید.
+- در **Settings ← Running in the background**:
+  - **Start after reboot**: بعد از ری‌استارت گوشی، اگر سرور روشن بوده دوباره روشنش می‌کند.
+  - **Allow background use**: از اندروید می‌خواهد بهینه‌سازی باتری را برای YourTURN خاموش کند تا سرور هیچ‌وقت متوقف نشود.
+- دستگاه‌های دیگر معمولاً از طریق **Wi-Fi** به گوشی وصل می‌شوند. اینترنت موبایل تقریباً همیشه اتصال‌های ورودی را می‌بندد.
+
+### کلید امضای اپ (برای انتشار)
+
+APK نسخهٔ نهایی باید همیشه با **یک کلید ثابت** امضا شود تا نسخه‌های بعدی بتوانند روی نسخهٔ قبلی نصب شوند. یک بار کلید بسازید و **فایلش را جای امنی نگه دارید** (اگر گم شود، دیگر نمی‌توانید آپدیت منتشر کنید):
+
+```sh
+keytool -genkeypair -v -keystore yourturn-release.jks -alias yourturn \
+  -keyalg RSA -keysize 4096 -validity 10000
+```
+
+بعد در گیت‌هاب: **Settings ← Secrets and variables ← Actions ← New repository secret** و این چهار Secret را بسازید:
+
+| نام Secret | مقدار |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | محتوای فایل به base64: در لینوکس `base64 -w0 yourturn-release.jks`، در مک `base64 -i yourturn-release.jks` |
+| `ANDROID_KEYSTORE_PASSWORD` | رمز keystore |
+| `ANDROID_KEY_ALIAS` | `yourturn` (همان alias بالا) |
+| `ANDROID_KEY_PASSWORD` | رمز کلید (اگر جدا نگذاشتید، همان رمز keystore) |
+
+اگر این Secretها نباشند، APK با یک کلید موقت امضا می‌شود. چنین APKی نصب می‌شود ولی نمی‌تواند نسخهٔ نصب‌شدهٔ قبلی را آپدیت کند و در Actions هم هشدارش را می‌بینید.
+
+برای ساخت نسخهٔ امضاشده روی کامپیوتر خودتان:
+
+```sh
+cd android
+export ANDROID_KEYSTORE_FILE=/path/to/yourturn-release.jks
+export ANDROID_KEYSTORE_PASSWORD=...
+export ANDROID_KEY_ALIAS=yourturn
+export ANDROID_KEY_PASSWORD=...
+./gradlew assembleRelease
+# -> app/build/outputs/apk/release/app-release.apk
+```
 
 ---
 
@@ -128,7 +210,7 @@ cargo clippy --all-targets --no-default-features -- -D warnings
 
 ### CI
 
-با هر push به شاخهٔ `main` و هر Pull Request، فایل `.github/workflows/ci.yml` روی ویندوز، لینوکس و macOS اجرا می‌شود: فرمت، Clippy، همهٔ تست‌ها، ساخت release و یک smoke test روی فایل نهایی.
+با هر push به شاخهٔ `main` و هر Pull Request، فایل `.github/workflows/ci.yml` روی ویندوز، لینوکس و macOS اجرا می‌شود: فرمت، Clippy، همهٔ تست‌ها، ساخت release و یک smoke test روی فایل نهایی. یک job جدا هم APK اندروید را می‌سازد و در بخش Artifacts همان اجرا می‌گذارد تا بتوانید روی گوشی امتحانش کنید.
 
 ---
 
@@ -146,6 +228,7 @@ cargo clippy --all-targets --no-default-features -- -D warnings
    | `yourturn-X.Y.Z-linux-x86_64.tar.gz` | لینوکس دسکتاپ ۶۴ بیتی (به‌همراه `install.sh`) |
    | `yourturn-X.Y.Z-linux-aarch64.tar.gz` | لینوکس ARM64 |
    | `yourturn-X.Y.Z-linux-x86_64-headless.tar.gz` | سرور لینوکس، بدون GUI، کاملاً استاتیک |
+   | `yourturn-X.Y.Z-android.apk` | اندروید 8.0 به بعد (با کلید شما امضا می‌شود؛ بخش ۳-ب) |
    | `SHA256SUMS.txt` | چک‌سام همهٔ فایل‌ها |
 
 3. اگر Release آن تگ وجود نداشته باشد آن را با یادداشت‌های خودکار می‌سازد و فایل‌ها را به آن پیوست می‌کند.
@@ -193,6 +276,9 @@ git push origin main v0.2.0
 | ویندوز: پیام فایروال | گزینهٔ **Allow access** را بزنید تا دستگاه‌های شبکه بتوانند وصل شوند. |
 | macOS: «cannot be opened» | روی `YourTURN.app` راست‌کلیک ← **Open** ← **Open**، یا: `xattr -dr com.apple.quarantine /Applications/YourTURN.app` |
 | لینوکس: پنجره باز نمی‌شود (مثلاً روی سرور بدون صفحه‌نمایش) | از `yourturn start` یا نسخهٔ headless استفاده کنید. |
+| اندروید: «App not installed» هنگام آپدیت | APK جدید با کلید دیگری امضا شده. Secretهای امضا را تنظیم کنید (بخش ۳-ب) یا نسخهٔ قبلی را حذف و دوباره نصب کنید. |
+| اندروید: سرور بعد از مدتی در پس‌زمینه قطع می‌شود | در Settings دکمهٔ **Allow background use** را بزنید. بعضی گوشی‌ها (شیائومی، هواوی، سامسونگ) تنظیم «اجرای خودکار/مدیریت باتری» جدا هم دارند. |
+| اندروید: از اینترنت موبایل وصل نمی‌شود | اپراتورها معمولاً اتصال ورودی را می‌بندند (CGNAT). روی Wi-Fi استفاده کنید. |
 | فقط شبکه‌هایی که UDP را کامل بسته‌اند وصل نمی‌شوند | این نسخه فقط TURN روی UDP را پشتیبانی می‌کند؛ TURN روی TCP/TLS هنوز اضافه نشده است. |
 
 برای دیدن جزئیات بیشتر پروتکل: `yourturn start --verbose`
@@ -206,7 +292,7 @@ src/main.rs             فایل اجرایی اصلی (در ویندوز پنج
 src/bin/yourturn-cli.rs فایل اجرایی کنسولی با همان امکانات
 src/app.rs              انتخاب بین GUI و CLI
 src/cli.rs              دستورهای خط فرمان (clap)
-src/gui/                برنامهٔ گرافیکی (egui/eframe)
+src/gui/                برنامهٔ گرافیکی (egui/eframe): صفحه‌ها، تم و ویجت‌ها
 src/controller.rs       اجرای سرور در پس‌زمینه برای GUI (بدون هنگ کردن رابط)
 src/server.rs           روشن/خاموش کردن سرور TURN و آمار
 src/auth.rs             احراز هویت ثابت و موقت
@@ -215,6 +301,9 @@ src/net.rs              تشخیص IP شبکهٔ محلی و IP عمومی
 src/info.rs             آدرس‌های اتصال، JSON و کد جاوااسکریپت
 src/logging.rs          لاگ برای GUI و CLI
 tests/server.rs         تست‌های end-to-end
+android/native/         پل JNI به زبان Rust برای اندروید
+android/app/            اپ اندروید (Kotlin + Jetpack Compose) و سرویس پس‌زمینه
+assets/                 آیکون (SVG، PNG، ICO، ICNS) و فونت Inter
 packaging/              فایل‌های بسته‌بندی macOS و لینوکس
 .github/workflows/      CI و انتشار خودکار
 ```

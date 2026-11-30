@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YourTURN</string>
+    <string name="channel_name">TURN server</string>
+    <string name="channel_description">Shows while the TURN server is running</string>
+    <string name="notification_starting">Starting the TURN server…</string>
+    <string name="notification_running">TURN server is running</string>
+    <string name="notification_failed">TURN server could not start</string>
+    <string name="action_turn_off">Turn off</string>
+</resources>

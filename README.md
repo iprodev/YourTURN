@@ -5,8 +5,8 @@
 <h1 align="center">YourTURN</h1>
 
 <p align="center">
-  A standalone WebRTC <b>TURN/STUN server</b> with a one-click desktop app and a CLI.<br>
-  One small executable. No installation, no runtime, no configuration files to write.
+  A standalone WebRTC <b>TURN/STUN server</b> with a one-click app for Windows, macOS, Linux and Android, plus a CLI.<br>
+  No installation, no runtime, no configuration files to write.
 </p>
 
 <p align="center">
@@ -16,7 +16,9 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/app-running.png" width="420" alt="YourTURN desktop app while the server is running">
+  <img src="docs/screenshots/desktop.png" width="360" alt="YourTURN desktop app while the server is running">
+  &nbsp;&nbsp;
+  <img src="docs/screenshots/android.png" width="300" alt="YourTURN Android app while the server is running">
 </p>
 
 راهنمای فارسی ساخت، تست و انتشار: **[docs/GUIDE.fa.md](docs/GUIDE.fa.md)**
@@ -32,7 +34,7 @@
 - **Full CLI** for servers, scripts and containers (`yourturn start`), with environment-variable support.
 - **Time-limited credentials** (TURN REST API, compatible with coturn's `use-auth-secret`) alongside a static user.
 - **Public IP detection** via STUN for servers behind NAT or in the cloud, and an optional **relay port range** for firewalls.
-- **Cross-platform:** Windows, macOS (Apple Silicon & Intel) and Linux (x86_64 & ARM64), plus a fully static headless Linux build.
+- **Cross-platform:** Windows, macOS (Apple Silicon & Intel), Linux (x86_64 & ARM64), a fully static headless Linux build, and **Android** with a background service.
 - Pure Rust, built on the [`turn`](https://crates.io/crates/turn) crate from the webrtc-rs project.
 
 ## Download
@@ -45,6 +47,7 @@ Get the latest build from the **[Releases page](https://github.com/iprodev/YourT
 | macOS 11+ (Apple Silicon & Intel) | `yourturn-<version>-macos-universal.zip` | Unzip, move **YourTURN.app** to Applications, open it |
 | Linux desktop (x86_64 / ARM64) | `yourturn-<version>-linux-<arch>.tar.gz` | Extract, run `./yourturn` (or `./install.sh` for a menu entry) |
 | Linux server, no GUI (static) | `yourturn-<version>-linux-x86_64-headless.tar.gz` | Extract, run `./yourturn start` |
+| Android 8.0+ | `yourturn-<version>-android.apk` | Open the file on the phone and install it |
 
 Each release also has a `SHA256SUMS.txt` file.
 
@@ -53,13 +56,25 @@ Each release also has a `SHA256SUMS.txt` file.
 > - **macOS:** the app is not notarized. Right-click **YourTURN.app** → *Open* → *Open* (only the first time), or run `xattr -dr com.apple.quarantine /Applications/YourTURN.app`.
 > - **Linux:** a normal desktop with X11 or Wayland and OpenGL is all that is needed.
 
-## Using the desktop app
+## Using the app
 
-1. Open **YourTURN** and press **Turn ON**.
+1. Open **YourTURN** and press the big round button.
 2. Copy the connection details (or the whole `iceServers` JSON) into your WebRTC app.
-3. Watch the status line and the log; press **Turn OFF** when you are done.
+3. Watch uptime, sessions and traffic; the **Logs** tab shows every relay session. Press the button again to turn the server off.
 
-Settings (listen address, port, public IP, username/password, realm, relay port range, shared secret) can be edited in **Settings** while the server is off. They are saved automatically when you turn the server on.
+The **Settings** tab (listen address, port, public IP, username/password, realm, relay port range, shared secret) can be edited while the server is off and is saved automatically. The app follows the system's light/dark theme.
+
+## Android
+
+The Android app runs the same Rust engine as the desktop version.
+
+- **Runs in the background.** While the server is on, a foreground service keeps it running with the screen off or the app closed, and shows a notification with the address, sessions and traffic. **Turn off** is right in the notification.
+- **Keeps working on the move.** When the phone's network address changes (for example after Wi-Fi reconnects), the server restarts on the new address automatically, unless you set a fixed Public IP.
+- **Optional:** *Start after reboot* turns the server back on after a restart if you left it on. *Allow background use* asks Android to exempt YourTURN from battery optimization so it is never paused.
+- Requires Android 8.0 or newer. Allow notifications when asked so you can see the server status.
+- Other devices usually reach the phone over **Wi-Fi**. Mobile data networks almost always block incoming connections.
+
+Install: download `yourturn-<version>-android.apk` on the phone, open it and allow installing from your browser/file manager when Android asks.
 
 ## Using the command line
 
@@ -187,6 +202,8 @@ Settings are stored as TOML and shared by the app and the CLI (`yourturn config 
 
 ## Building from source
 
+### Desktop and CLI
+
 Requirements: [Rust](https://rustup.rs) 1.95 or newer. No other libraries are needed on any platform.
 
 ```sh
@@ -200,9 +217,23 @@ Run the checks used by CI:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --all-targets          # unit + end-to-end tests with a real TURN client
 ```
+
+### Android
+
+Requirements: JDK 17+ (21 recommended), the Android SDK with an NDK (Android Studio installs both), Rust with the Android targets, and `cargo-ndk`:
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cargo install cargo-ndk
+cd android
+./gradlew assembleDebug           # builds the Rust engine for all ABIs, then the APK
+# -> app/build/outputs/apk/debug/app-debug.apk
+```
+
+The project in `android/` opens in Android Studio as well. Gradle builds the Rust library automatically; add `-PskipRust` to skip that step when it is already up to date.
 
 ## Releasing
 
@@ -215,6 +246,8 @@ git tag v0.2.0
 git push origin main v0.2.0
 ```
 
+The Android APK is signed with your key when these repository secrets exist: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (see the Persian guide for creating them). Without them the APK is signed with a temporary key, which installs fine but cannot update an earlier install.
+
 Publishing a release with a new tag from the GitHub web UI works too. A failed or missing build can be re-run from *Actions → Release → Run workflow* with the tag name; running it with no tag makes a test build (downloadable from the run's *Artifacts*) without publishing anything. Step-by-step instructions in Persian: [docs/GUIDE.fa.md](docs/GUIDE.fa.md).
 
 ## Project layout
@@ -225,7 +258,7 @@ src/
   bin/yourturn-cli.rs  console executable (same features)
   app.rs             chooses GUI or CLI
   cli.rs             command-line interface (clap)
-  gui/               desktop app (egui/eframe)
+  gui/               desktop app (egui/eframe): screens, theme, widgets
   controller.rs      runs the server in the background for the GUI
   server.rs          TURN server lifecycle and statistics
   auth.rs            static + time-limited credentials
@@ -234,6 +267,10 @@ src/
   info.rs            connection URLs, iceServers JSON, JS snippet
   logging.rs         in-memory log for the GUI, stderr for the CLI
 tests/server.rs      end-to-end tests (relay data, restarts, auth)
+android/
+  native/            Rust JNI bridge (libyourturn_android.so)
+  app/               Kotlin + Jetpack Compose app, foreground service
+assets/              icon (SVG/PNG/ICO/ICNS) and the Inter font
 packaging/           macOS Info.plist, Linux .desktop + install script
 .github/workflows/   CI and release automation
 ```
@@ -245,4 +282,4 @@ packaging/           macOS Info.plist, Linux .desktop + install script
 
 ## License
 
-[MIT](LICENSE) © 2026 Hemin Chawroka Yekshava
+[MIT](LICENSE) © 2026 Hemin Chawroka Yekshava. The Inter font is used under the [SIL Open Font License](assets/fonts/OFL.txt).

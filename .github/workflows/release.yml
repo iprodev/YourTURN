@@ -1,7 +1,7 @@
 name: Release
 
-# Builds ready-to-run binaries for Windows, Linux and macOS and attaches them
-# to the GitHub Release of the tag.
+# Builds ready-to-run binaries for Windows, Linux, macOS and Android and
+# attaches them to the GitHub Release of the tag.
 #
 # Triggered by:
 #   * pushing a tag like v1.2.3            (git tag v1.2.3 && git push origin v1.2.3)
@@ -133,6 +133,7 @@ jobs:
           mkdir -p "$OUT"
           cp README.md LICENSE "$OUT/"
           cp docs/GUIDE.fa.md "$OUT/GUIDE.fa.md"
+          cp assets/fonts/OFL.txt "$OUT/Inter-font-license.txt"
           case "${{ matrix.name }}" in
             windows-*)
               cp "$BIN/yourturn.exe" "$OUT/YourTURN.exe"
@@ -171,9 +172,67 @@ jobs:
             dist/*.tar.gz
           if-no-files-found: error
 
+  android:
+    name: Build android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG || github.ref }}
+
+      - name: Determine version
+        shell: bash
+        run: |
+          if [ -n "$TAG" ]; then VERSION="${TAG#v}"; else VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2); fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set: the APK is signed with a temporary key and cannot update an earlier install. See docs/GUIDE.fa.md."
+          fi
+
+      - name: Build APK
+        working-directory: android
+        env:
+          VERSION_NAME: ${{ env.VERSION }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          ./gradlew assembleRelease --no-daemon
+          mkdir -p ../dist
+          cp app/build/outputs/apk/release/app-release.apk "../dist/yourturn-${VERSION}-android.apk"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: dist/*.apk
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, android]
     # Manual runs without a tag are test builds: keep the artifacts only.
     if: github.event_name == 'push' || inputs.tag != ''
     runs-on: ubuntu-latest
@@ -208,6 +267,7 @@ jobs:
           | Linux desktop (x86_64) | \`yourturn-${VERSION}-linux-x86_64.tar.gz\` |
           | Linux desktop (ARM64) | \`yourturn-${VERSION}-linux-aarch64.tar.gz\` |
           | Linux server, no GUI, static (x86_64) | \`yourturn-${VERSION}-linux-x86_64-headless.tar.gz\` |
+          | Android 8.0+ | \`yourturn-${VERSION}-android.apk\` |
 
           Unzip and run — no installation or extra software needed. See the README for details.
 

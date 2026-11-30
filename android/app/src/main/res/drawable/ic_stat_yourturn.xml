@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from the YourTURN icon geometry. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24.0"
+    android:viewportHeight="24.0">
+    <path
+        android:pathData="M21.500,11.001 A9.553,9.553 0 0,0 2.716,9.750 L11.621,9.750 M9.779,7.908 L11.621,9.750 L9.779,11.592"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.871"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M2.500,12.999 A9.553,9.553 0 0,0 21.284,14.250 L12.379,14.250 M14.221,16.092 L12.379,14.250 L14.221,12.408"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.871"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+</vector>

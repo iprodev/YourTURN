@@ -1,7 +1,11 @@
-//! Desktop app built with egui/eframe: one big ON/OFF button, copyable
-//! connection info, settings and a live log.
+//! Desktop app built with egui/eframe.
+//!
+//! `App` owns the state and the actions (turn on/off, copy, settings, logs);
+//! `screens` only lays things out.
 
-mod style;
+mod screens;
+mod theme;
+mod widgets;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -9,10 +13,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Grid, Layout, RichText, ScrollArea, Sense,
-    TextEdit, TextStyle, Ui, Vec2,
-};
+use eframe::egui::{self, RichText, ScrollArea, TextEdit, Ui};
 
 use crate::config::{
     default_config_path, generate_password, Config, Field, GENERATED_PASSWORD_LEN,
@@ -24,7 +25,7 @@ use crate::net::{self, LocalAddress};
 use crate::server::{format_bytes, format_duration};
 use crate::{APP_NAME, VERSION};
 
-use style::{AMBER, GREEN, GREY, RED};
+use theme::{regular, semibold, Palette};
 
 const ICON_PNG: &[u8] = include_bytes!("../../assets/icon-256.png");
 const NOTICE_DURATION: Duration = Duration::from_millis(1800);
@@ -37,8 +38,8 @@ pub fn run(config_path: Option<PathBuf>) -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_app_id("yourturn")
-        .with_inner_size([470.0, 760.0])
-        .with_min_inner_size([380.0, 520.0]);
+        .with_inner_size([440.0, 800.0])
+        .with_min_inner_size([360.0, 560.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
         viewport = viewport.with_icon(Arc::new(icon));
     }
@@ -51,7 +52,7 @@ pub fn run(config_path: Option<PathBuf>) -> anyhow::Result<()> {
         APP_NAME,
         options,
         Box::new(move |cc| {
-            style::apply(&cc.egui_ctx);
+            theme::install(&cc.egui_ctx);
             Ok(Box::new(App::new(&cc.egui_ctx, config_path)?))
         }),
     )
@@ -70,7 +71,21 @@ struct Notice {
     until: Instant,
 }
 
-struct App {
+/// Screens of the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page {
+    Home,
+    Settings,
+    Logs,
+}
+
+/// Plain-language description of the current status.
+pub(crate) struct StatusView {
+    pub title: String,
+    pub subtitle: String,
+}
+
+pub(crate) struct App {
     controller: Controller,
     config: Config,
     saved_config: Config,
@@ -79,11 +94,13 @@ struct App {
     lan_ip: Option<IpAddr>,
     show_password: bool,
     show_secret: bool,
-    settings_open: bool,
     public_ip_job: Option<Receiver<Result<IpAddr, String>>>,
     notice: Option<Notice>,
     logs: Vec<LogLine>,
     logs_generation: u64,
+    /// Colors for the current (system) theme.
+    palette: Palette,
+    page: Page,
 }
 
 impl App {
@@ -123,16 +140,19 @@ impl App {
             lan_ip: None,
             show_password: false,
             show_secret: false,
-            settings_open: false,
             public_ip_job: None,
             notice: None,
             logs: Vec::new(),
             logs_generation: u64::MAX,
+            palette: Palette::for_theme(ctx.theme()),
+            page: Page::Home,
         };
         app.refresh_network();
-        log::info!("{APP_NAME} {VERSION} ready. Press \"Turn ON\" to start the TURN server.");
+        log::info!("{APP_NAME} {VERSION} ready.");
         Ok(app)
     }
+
+    // ---------------------------------------------------------------- actions
 
     fn refresh_network(&mut self) {
         self.addresses = net::local_addresses();
@@ -151,6 +171,15 @@ impl App {
         }
     }
 
+    /// Starts or stops the server depending on its state.
+    pub(crate) fn toggle_server(&mut self, status: &Status) {
+        match status {
+            Status::Running { .. } => self.controller.stop(),
+            Status::Stopped | Status::Failed(_) => self.turn_on(),
+            Status::Starting | Status::Stopping => {}
+        }
+    }
+
     fn turn_on(&mut self) {
         self.refresh_network();
         match self.config.resolve() {
@@ -161,22 +190,23 @@ impl App {
             }
             Err(e) => {
                 log::warn!("Cannot start: {e}");
-                self.settings_open = true;
+                self.page = Page::Settings;
                 self.notify(NoticeKind::Error, e.message);
             }
         }
     }
 
     fn notify(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        let factor = if kind == NoticeKind::Error { 3 } else { 1 };
         self.notice = Some(Notice {
             text: text.into(),
             kind,
-            until: Instant::now() + NOTICE_DURATION * if kind == NoticeKind::Error { 3 } else { 1 },
+            until: Instant::now() + NOTICE_DURATION * factor,
         });
     }
 
-    fn copy(&mut self, ui: &Ui, what: &str, text: String) {
-        ui.ctx().copy_text(text);
+    pub(crate) fn copy(&mut self, ctx: &egui::Context, what: &str, text: String) {
+        ctx.copy_text(text);
         self.notify(NoticeKind::Info, format!("Copied {what}"));
     }
 
@@ -198,13 +228,11 @@ impl App {
                 Err(TryRecvError::Disconnected) => self.public_ip_job = None,
             }
         }
-
         if logging::generation() != self.logs_generation {
             let (generation, lines) = logging::snapshot();
             self.logs_generation = generation;
             self.logs = lines;
         }
-
         if self
             .notice
             .as_ref()
@@ -214,111 +242,11 @@ impl App {
         }
     }
 
-    // ----------------------------------------------------------------- header
+    // ------------------------------------------------------------ view models
 
-    fn header(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(APP_NAME).size(20.0).strong());
-            ui.label(RichText::new(format!("v{VERSION}")).weak().small());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(notice) = &self.notice {
-                    let color = match notice.kind {
-                        NoticeKind::Info => GREEN,
-                        NoticeKind::Error => RED,
-                    };
-                    ui.label(RichText::new(&notice.text).color(color).strong());
-                } else {
-                    ui.label(RichText::new("WebRTC TURN server").weak());
-                }
-            });
-        });
-    }
-
-    // ------------------------------------------------------------ power area
-
-    fn power(&mut self, ui: &mut Ui, status: &Status) {
-        ui.add_space(12.0);
-        let (label, color, enabled) = match status {
-            Status::Stopped | Status::Failed(_) => ("Turn ON", GREEN, true),
-            Status::Running { .. } => ("Turn OFF", RED, true),
-            Status::Starting => ("Starting…", GREY, false),
-            Status::Stopping => ("Stopping…", GREY, false),
-        };
-
-        ui.vertical_centered(|ui| {
-            let button = Button::new(
-                RichText::new(label)
-                    .size(24.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            )
-            .fill(color)
-            .min_size(Vec2::new(250.0, 68.0))
-            .corner_radius(CornerRadius::same(34));
-            let response = ui
-                .add_enabled(enabled, button)
-                .on_hover_text(if status.is_running() {
-                    "Stop the TURN server"
-                } else {
-                    "Start the TURN server with the settings below"
-                });
-            if response.clicked() {
-                if status.is_running() {
-                    self.controller.stop();
-                } else {
-                    self.turn_on();
-                }
-            }
-        });
-
-        ui.add_space(8.0);
-        ui.vertical_centered(|ui| {
-            let (dot, text) = match status {
-                Status::Stopped => (GREY, "TURN server is off".to_owned()),
-                Status::Starting => (AMBER, "Starting…".to_owned()),
-                Status::Stopping => (AMBER, "Stopping…".to_owned()),
-                Status::Failed(_) => (RED, "Could not start".to_owned()),
-                Status::Running { since, stats, .. } => {
-                    let s = stats.get();
-                    (
-                        GREEN,
-                        format!(
-                            "Online · {} · {} active session{} · {} relayed",
-                            format_duration(since.elapsed()),
-                            s.active_allocations,
-                            if s.active_allocations == 1 { "" } else { "s" },
-                            format_bytes(s.relayed_bytes)
-                        ),
-                    )
-                }
-            };
-            ui.horizontal(|ui| {
-                // Center the dot + text pair.
-                let text_width = ui.fonts_mut(|f| {
-                    f.layout_no_wrap(
-                        text.clone(),
-                        TextStyle::Body.resolve(ui.style()),
-                        Color32::WHITE,
-                    )
-                    .size()
-                    .x
-                });
-                let total = 14.0 + text_width;
-                ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
-                status_dot(ui, dot);
-                ui.label(text);
-            });
-            if let Status::Failed(message) = status {
-                ui.label(RichText::new(message).color(RED));
-            }
-        });
-        ui.add_space(12.0);
-    }
-
-    // -------------------------------------------------------- connection card
-
-    fn connection(&mut self, ui: &mut Ui, status: &Status) {
-        let (info, live) = match status {
+    /// Connection info of the running server, or a preview of the settings.
+    pub(crate) fn info(&self, status: &Status) -> (Option<Arc<ServerInfo>>, bool) {
+        match status {
             Status::Running { info, .. } => (Some(Arc::clone(info)), true),
             _ => {
                 let lan_ip = self.lan_ip;
@@ -335,276 +263,331 @@ impl App {
                     .map(|rc| Arc::new(ServerInfo::preview(&rc)));
                 (preview, false)
             }
-        };
+        }
+    }
 
-        style::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Connection").strong().size(16.0));
-                if !live {
-                    ui.label(RichText::new("preview — server is off").weak().small());
-                }
+    pub(crate) fn status_view(&self, status: &Status) -> StatusView {
+        let (title, subtitle) = match status {
+            Status::Stopped => (
+                "Server is off".to_owned(),
+                "Tap the button to start".to_owned(),
+            ),
+            Status::Starting => ("Starting…".into(), "Opening the port".into()),
+            Status::Stopping => ("Stopping…".into(), "Closing sessions".into()),
+            Status::Failed(message) => ("Could not start".into(), message.clone()),
+            Status::Running { info, .. } => (
+                "Server is running".into(),
+                format!("{} · UDP", info.address()),
+            ),
+        };
+        StatusView { title, subtitle }
+    }
+
+    /// Uptime, active sessions, relayed traffic.
+    pub(crate) fn stat_values(&self, status: &Status) -> [String; 3] {
+        match status {
+            Status::Running { since, stats, .. } => {
+                let s = stats.get();
+                [
+                    format_duration(since.elapsed()),
+                    s.active_allocations.to_string(),
+                    format_bytes(s.relayed_bytes),
+                ]
+            }
+            _ => ["—".into(), "—".into(), "—".into()],
+        }
+    }
+
+    pub(crate) fn network_hint(info: &ServerInfo) -> String {
+        if net::is_private(&info.relay_ip) || info.relay_ip.is_loopback() {
+            format!(
+                "Reachable from your local network. For internet clients, forward UDP port {} \
+                 (and the relay ports) on your router and set the Public IP in Settings.",
+                info.port()
+            )
+        } else {
+            format!(
+                "Make sure UDP port {} and the relay ports are allowed by your firewall.",
+                info.port()
+            )
+        }
+    }
+
+    // ------------------------------------------------------- shared sections
+
+    /// The transient "Copied …" / error message, if any.
+    pub(crate) fn notice_label(&self, ui: &mut Ui) {
+        if let Some(notice) = &self.notice {
+            let color = match notice.kind {
+                NoticeKind::Info => self.palette.success,
+                NoticeKind::Error => self.palette.danger,
+            };
+            ui.label(
+                RichText::new(&notice.text)
+                    .font(semibold(13.0))
+                    .color(color),
+            );
+        }
+    }
+
+    /// TURN / STUN / username / password rows with copy buttons.
+    pub(crate) fn connection_rows(&mut self, ui: &mut Ui, info: &ServerInfo, label_width: f32) {
+        let p = self.palette;
+        let ctx = ui.ctx().clone();
+        for (label, value) in [
+            ("TURN URL", info.turn_url()),
+            ("STUN URL", info.stun_url()),
+            ("Username", info.username.clone()),
+        ] {
+            if widgets::kv_row(ui, &p, label, &value, None, label_width).0 {
+                self.copy(&ctx, &label.to_lowercase(), value);
+            }
+        }
+        let (copy, eye) = widgets::kv_row(
+            ui,
+            &p,
+            "Password",
+            &info.password,
+            Some(self.show_password),
+            label_width,
+        );
+        if copy {
+            self.copy(&ctx, "password", info.password.clone());
+        }
+        if eye {
+            self.show_password = !self.show_password;
+        }
+    }
+
+    /// All settings, grouped into cards. Disabled while the server runs.
+    pub(crate) fn settings_form(&mut self, ui: &mut Ui, status: &Status) {
+        let p = self.palette;
+        let editable = matches!(status, Status::Stopped | Status::Failed(_));
+        if !editable {
+            widgets::card_with(ui, &p, p.accent_soft, 12, |ui| {
+                ui.label(
+                    RichText::new("Turn the server off to change settings.")
+                        .font(semibold(13.0))
+                        .color(p.accent),
+                );
             });
+            ui.add_space(10.0);
+        }
+        ui.add_enabled_ui(editable, |ui| self.settings_fields(ui));
+    }
+
+    fn settings_fields(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let error = self.config.validate().err();
+        let invalid = |field: Field| error.as_ref().is_some_and(|e| e.field == field);
+
+        widgets::card(ui, &p, |ui| {
+            widgets::section_title(ui, &p, "Network");
             ui.add_space(4.0);
 
-            let Some(info) = info else {
-                ui.label(
-                    RichText::new("Fix the settings below to see the connection details.")
-                        .color(AMBER),
+            field_label(
+                ui,
+                &p,
+                "Listen on",
+                "Local IP address to listen on. 0.0.0.0 = all network interfaces.",
+            );
+            field_row(ui, |ui| {
+                ui.menu_button("Choose", |ui| {
+                    if ui.button("0.0.0.0 — all IPv4 interfaces").clicked() {
+                        self.config.listen_address = "0.0.0.0".into();
+                        ui.close();
+                    }
+                    if ui.button(":: — all IPv6 interfaces").clicked() {
+                        self.config.listen_address = "::".into();
+                        ui.close();
+                    }
+                    for a in &self.addresses {
+                        if ui.button(format!("{} — {}", a.ip, a.interface)).clicked() {
+                            self.config.listen_address = a.ip.to_string();
+                            ui.close();
+                        }
+                    }
+                });
+                text_field(
+                    ui,
+                    &p,
+                    &mut self.config.listen_address,
+                    "0.0.0.0",
+                    invalid(Field::ListenAddress),
                 );
-                return;
-            };
+            });
 
-            self.info_row(ui, "TURN URL", &info.turn_url(), false);
-            self.info_row(ui, "STUN URL", &info.stun_url(), false);
-            self.info_row(ui, "Username", &info.username, false);
-            self.info_row(ui, "Password", &info.password, true);
+            field_label(
+                ui,
+                &p,
+                "Port (UDP)",
+                "UDP port for STUN/TURN. The standard port is 3478.",
+            );
+            ui.add(
+                egui::DragValue::new(&mut self.config.port)
+                    .range(1..=65535)
+                    .speed(1.0),
+            );
 
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button("Copy iceServers JSON")
-                    .on_hover_text("For RTCPeerConnection({ iceServers: … })")
+            field_label(
+                ui,
+                &p,
+                "Public IP",
+                "Address announced to clients. Empty = your LAN IP (auto-detected). \
+                 Use your public IP when the server is behind a router with port forwarding.",
+            );
+            field_row(ui, |ui| {
+                if self.public_ip_job.is_some() {
+                    ui.spinner();
+                } else if ui
+                    .button("Detect")
+                    .on_hover_text("Ask public STUN servers for this network's public IP")
                     .clicked()
                 {
-                    self.copy(ui, "iceServers JSON", info.ice_servers_json());
+                    self.public_ip_job = Some(self.controller.detect_public_ip());
                 }
-                if ui.button("Copy JS snippet").clicked() {
-                    self.copy(ui, "JavaScript snippet", info.js_snippet());
-                }
-                if ui.button("Copy all").clicked() {
-                    self.copy(ui, "connection details", info.summary());
-                }
+                ui.menu_button("Choose", |ui| {
+                    if ui.button("Auto-detect (LAN IP)").clicked() {
+                        self.config.public_ip.clear();
+                        ui.close();
+                    }
+                    for a in &self.addresses {
+                        if ui.button(format!("{} — {}", a.ip, a.interface)).clicked() {
+                            self.config.public_ip = a.ip.to_string();
+                            ui.close();
+                        }
+                    }
+                });
+                let hint = match self.lan_ip {
+                    Some(ip) => format!("auto ({ip})"),
+                    None => "auto".to_owned(),
+                };
+                text_field(
+                    ui,
+                    &p,
+                    &mut self.config.public_ip,
+                    &hint,
+                    invalid(Field::PublicIp),
+                );
             });
 
+            field_label(
+                ui,
+                &p,
+                "Relay ports",
+                "UDP ports used for relayed media. Limit them to open fewer ports in a firewall.",
+            );
+            ui.horizontal(|ui| {
+                let mut limited =
+                    self.config.relay_port_min != 0 || self.config.relay_port_max != 0;
+                if ui.checkbox(&mut limited, "Limit to").changed() {
+                    (self.config.relay_port_min, self.config.relay_port_max) =
+                        if limited { DEFAULT_RELAY_RANGE } else { (0, 0) };
+                }
+                if limited {
+                    ui.add(egui::DragValue::new(&mut self.config.relay_port_min).range(1..=65535));
+                    ui.label("–");
+                    ui.add(egui::DragValue::new(&mut self.config.relay_port_max).range(1..=65535));
+                } else {
+                    ui.label(RichText::new("any port").color(p.muted));
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+        widgets::card(ui, &p, |ui| {
+            widgets::section_title(ui, &p, "Authentication");
             ui.add_space(4.0);
-            let hint = if net::is_private(&info.relay_ip) || info.relay_ip.is_loopback() {
-                format!(
-                    "Reachable from your local network. For internet clients, forward UDP port {} \
-                     (and the relay ports) on your router and set the Public IP in Settings.",
-                    info.port()
-                )
-            } else {
-                format!(
-                    "Make sure UDP port {} and the relay ports are allowed by your firewall.",
-                    info.port()
-                )
-            };
-            ui.label(RichText::new(hint).weak().small());
+
+            field_label(
+                ui,
+                &p,
+                "Username",
+                "TURN username clients authenticate with.",
+            );
+            field_row(ui, |ui| {
+                text_field(
+                    ui,
+                    &p,
+                    &mut self.config.username,
+                    "username",
+                    invalid(Field::Username),
+                );
+            });
+
+            field_label(
+                ui,
+                &p,
+                "Password",
+                "TURN password clients authenticate with.",
+            );
+            field_row(ui, |ui| {
+                if ui
+                    .button("Generate")
+                    .on_hover_text("Create a new random password")
+                    .clicked()
+                {
+                    self.config.password = generate_password(GENERATED_PASSWORD_LEN);
+                }
+                let eye = if self.show_password { "Hide" } else { "Show" };
+                if ui.button(eye).clicked() {
+                    self.show_password = !self.show_password;
+                }
+                ui.add(
+                    TextEdit::singleline(&mut self.config.password)
+                        .password(!self.show_password)
+                        .desired_width(ui.available_width())
+                        .margin(egui::vec2(8.0, 6.0))
+                        .text_color_opt(invalid(Field::Password).then_some(p.danger)),
+                );
+            });
+
+            field_label(
+                ui,
+                &p,
+                "Realm",
+                "Authentication realm (rarely needs changing).",
+            );
+            field_row(ui, |ui| {
+                text_field(
+                    ui,
+                    &p,
+                    &mut self.config.realm,
+                    "yourturn",
+                    invalid(Field::Realm),
+                );
+            });
+
+            field_label(
+                ui,
+                &p,
+                "Shared secret (optional)",
+                "Also accept time-limited credentials made with this secret \
+                 (TURN REST API, compatible with coturn's use-auth-secret).",
+            );
+            field_row(ui, |ui| {
+                let eye = if self.show_secret { "Hide" } else { "Show" };
+                if ui.button(eye).clicked() {
+                    self.show_secret = !self.show_secret;
+                }
+                ui.add(
+                    TextEdit::singleline(&mut self.config.shared_secret)
+                        .password(!self.show_secret)
+                        .hint_text("disabled")
+                        .desired_width(ui.available_width())
+                        .margin(egui::vec2(8.0, 6.0))
+                        .text_color_opt(invalid(Field::SharedSecret).then_some(p.danger)),
+                );
+            });
         });
-    }
-
-    /// `label   value………………   [Show] [Copy]` with the value taking the free
-    /// width. Secret values are masked until "Show" is pressed.
-    fn info_row(&mut self, ui: &mut Ui, label: &str, value: &str, secret: bool) {
-        const LABEL_WIDTH: f32 = 78.0;
-        const BUTTON_WIDTH: f32 = 50.0;
-        let height = ui.spacing().interact_size.y;
-        let shown = if secret && !self.show_password {
-            "•".repeat(value.chars().count().min(16))
-        } else {
-            value.to_owned()
-        };
-        ui.horizontal(|ui| {
-            fixed_cell(ui, LABEL_WIDTH, height, |ui| {
-                ui.label(RichText::new(label).weak());
-            });
-            let spacing = ui.spacing().item_spacing.x;
-            let buttons = if secret { 2.0 } else { 1.0 };
-            let value_width = (ui.available_width() - buttons * (BUTTON_WIDTH + spacing)).max(40.0);
-            fixed_cell(ui, value_width, height, |ui| {
-                let response = ui.add(
-                    egui::Label::new(RichText::new(&shown).monospace())
-                        .truncate()
-                        .selectable(!secret),
-                );
-                if !secret {
-                    response.on_hover_text(&shown);
-                }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Copy").clicked() {
-                    self.copy(ui, &label.to_lowercase(), value.to_owned());
-                }
-                if secret {
-                    let eye = if self.show_password { "Hide" } else { "Show" };
-                    if ui.small_button(eye).clicked() {
-                        self.show_password = !self.show_password;
-                    }
-                }
-            });
-        });
-    }
-
-    // --------------------------------------------------------------- settings
-
-    fn settings(&mut self, ui: &mut Ui, status: &Status) {
-        let editable = matches!(status, Status::Stopped | Status::Failed(_));
-        let header = egui::CollapsingHeader::new(RichText::new("Settings").strong().size(16.0))
-            .id_salt("settings")
-            .open(Some(self.settings_open))
-            .show(ui, |ui| {
-                if !editable {
-                    ui.label(RichText::new("Turn the server off to change settings.").color(AMBER));
-                    ui.add_space(4.0);
-                }
-                ui.add_enabled_ui(editable, |ui| self.settings_form(ui));
-            });
-        if header.header_response.clicked() {
-            self.settings_open = !self.settings_open;
-        }
-    }
-
-    fn settings_form(&mut self, ui: &mut Ui) {
-        let error = self.config.validate().err();
-        let error_for = |field: Field| error.as_ref().is_some_and(|e| e.field == field);
-
-        Grid::new("settings_grid")
-            .num_columns(2)
-            .spacing([10.0, 8.0])
-            .show(ui, |ui| {
-                // Listen address
-                field_label(ui, "Listen on", "Local IP address to listen on. 0.0.0.0 = all network interfaces.");
-                ui.horizontal(|ui| {
-                    text_field(ui, &mut self.config.listen_address, "0.0.0.0", 150.0, error_for(Field::ListenAddress));
-                    ui.menu_button("Choose", |ui| {
-                        if ui.button("0.0.0.0 — all IPv4 interfaces").clicked() {
-                            self.config.listen_address = "0.0.0.0".into();
-                            ui.close();
-                        }
-                        if ui.button(":: — all IPv6 interfaces").clicked() {
-                            self.config.listen_address = "::".into();
-                            ui.close();
-                        }
-                        for a in &self.addresses {
-                            if ui.button(format!("{} — {}", a.ip, a.interface)).clicked() {
-                                self.config.listen_address = a.ip.to_string();
-                                ui.close();
-                            }
-                        }
-                    });
-                });
-                ui.end_row();
-
-                // Port
-                field_label(ui, "Port", "UDP port for STUN/TURN. The standard port is 3478.");
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut self.config.port).range(1..=65535).speed(1.0));
-                    ui.label(RichText::new("UDP").weak());
-                });
-                ui.end_row();
-
-                // Public IP
-                field_label(
-                    ui,
-                    "Public IP",
-                    "Address announced to clients. Empty = your LAN IP (auto-detected). \
-                     Use your public IP when the server is behind a router with port forwarding.",
-                );
-                ui.horizontal(|ui| {
-                    let hint = match self.lan_ip {
-                        Some(ip) => format!("auto ({ip})"),
-                        None => "auto".to_owned(),
-                    };
-                    text_field(ui, &mut self.config.public_ip, &hint, 150.0, error_for(Field::PublicIp));
-                    ui.menu_button("Choose", |ui| {
-                        if ui.button("Auto-detect (LAN IP)").clicked() {
-                            self.config.public_ip.clear();
-                            ui.close();
-                        }
-                        for a in &self.addresses {
-                            if ui.button(format!("{} — {}", a.ip, a.interface)).clicked() {
-                                self.config.public_ip = a.ip.to_string();
-                                ui.close();
-                            }
-                        }
-                    });
-                    if self.public_ip_job.is_some() {
-                        ui.spinner();
-                    } else if ui
-                        .button("Detect")
-                        .on_hover_text("Ask public STUN servers for this network's public IP")
-                        .clicked()
-                    {
-                        self.public_ip_job = Some(self.controller.detect_public_ip());
-                    }
-                });
-                ui.end_row();
-
-                // Credentials
-                field_label(ui, "Username", "TURN username clients authenticate with.");
-                text_field(ui, &mut self.config.username, "username", 220.0, error_for(Field::Username));
-                ui.end_row();
-
-                field_label(ui, "Password", "TURN password clients authenticate with.");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut self.config.password)
-                            .password(!self.show_password)
-                            .desired_width(150.0)
-                            .text_color_opt(error_for(Field::Password).then_some(RED)),
-                    );
-                    if ui.button("Generate").on_hover_text("Create a new random password").clicked() {
-                        self.config.password = generate_password(GENERATED_PASSWORD_LEN);
-                    }
-                });
-                ui.end_row();
-
-                field_label(ui, "Realm", "Authentication realm (rarely needs changing).");
-                text_field(ui, &mut self.config.realm, "yourturn", 220.0, error_for(Field::Realm));
-                ui.end_row();
-
-                // Relay ports
-                field_label(
-                    ui,
-                    "Relay ports",
-                    "UDP ports used for relayed media. Limit them to open fewer ports in a firewall.",
-                );
-                ui.horizontal(|ui| {
-                    let mut limited = self.config.relay_port_min != 0 || self.config.relay_port_max != 0;
-                    if ui.checkbox(&mut limited, "Limit to").changed() {
-                        (self.config.relay_port_min, self.config.relay_port_max) =
-                            if limited { DEFAULT_RELAY_RANGE } else { (0, 0) };
-                    }
-                    if limited {
-                        ui.add(egui::DragValue::new(&mut self.config.relay_port_min).range(1..=65535));
-                        ui.label("–");
-                        ui.add(egui::DragValue::new(&mut self.config.relay_port_max).range(1..=65535));
-                    } else {
-                        ui.label(RichText::new("any port").weak());
-                    }
-                });
-                ui.end_row();
-
-                // Shared secret
-                field_label(
-                    ui,
-                    "Shared secret",
-                    "Optional. Also accept time-limited credentials made with this secret \
-                     (TURN REST API, compatible with coturn's use-auth-secret).",
-                );
-                ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut self.config.shared_secret)
-                            .password(!self.show_secret)
-                            .hint_text("optional")
-                            .desired_width(150.0)
-                            .text_color_opt(error_for(Field::SharedSecret).then_some(RED)),
-                    );
-                    let eye = if self.show_secret { "Hide" } else { "Show" };
-                    if ui.button(eye).clicked() {
-                        self.show_secret = !self.show_secret;
-                    }
-                });
-                ui.end_row();
-            });
 
         if let Some(e) = &error {
-            ui.add_space(4.0);
-            ui.label(RichText::new(&e.message).color(RED));
+            ui.add_space(8.0);
+            ui.label(RichText::new(&e.message).color(p.danger));
         }
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Reset to defaults")
                 .on_hover_text("Restore default settings with a new random password")
@@ -623,87 +606,64 @@ impl App {
             }
         });
         if let Some(path) = &self.config_path {
-            ui.add_space(2.0);
+            ui.add_space(4.0);
             ui.label(
-                RichText::new(format!("Saved in {}", path.display()))
-                    .weak()
-                    .small(),
+                RichText::new(format!("Saved automatically in {}", path.display()))
+                    .font(regular(12.0))
+                    .color(p.muted),
             );
         }
     }
 
-    // ------------------------------------------------------------------- logs
-
-    fn logs_panel(&mut self, ui: &mut Ui) {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Logs").strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Clear").clicked() {
-                    logging::clear();
-                }
-                if ui.small_button("Copy").clicked() {
-                    self.copy(ui, "logs", logging::text());
-                }
-            });
-        });
-        ui.separator();
-
-        let row_height = ui.text_style_height(&TextStyle::Monospace);
+    /// The log lines, newest at the bottom, wrapped to the width.
+    pub(crate) fn logs_view(&mut self, ui: &mut Ui, height: f32) {
+        let p = self.palette;
         ScrollArea::vertical()
-            .id_salt("logs_scroll")
+            .id_salt("logs")
+            .max_height(height)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
-            .show_rows(ui, row_height, self.logs.len(), |ui, range| {
-                for line in &self.logs[range] {
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for line in &self.logs {
                     let color = match line.level {
-                        log::Level::Error => Some(RED),
-                        log::Level::Warn => Some(AMBER),
-                        log::Level::Info => None,
-                        _ => Some(GREY),
+                        log::Level::Error => p.danger,
+                        log::Level::Warn => p.warning,
+                        log::Level::Info => p.text,
+                        _ => p.muted,
                     };
-                    let mut text = RichText::new(format!("{}  {}", line.time, line.message))
-                        .monospace()
-                        .size(12.0);
-                    if let Some(c) = color {
-                        text = text.color(c);
-                    }
-                    ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
+                    let mut job = egui::text::LayoutJob::default();
+                    let mono = egui::FontId::monospace(12.0);
+                    job.append(
+                        &line.time,
+                        0.0,
+                        egui::TextFormat::simple(mono.clone(), p.muted),
+                    );
+                    job.append(&line.message, 10.0, egui::TextFormat::simple(mono, color));
+                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
                 }
             });
+    }
+
+    pub(crate) fn logs_actions(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        if widgets::icon_button(ui, &p, widgets::Icon::Copy, "Copy all logs").clicked() {
+            self.copy(ui.ctx(), "logs", logging::text());
+        }
+        if ui.small_button("Clear").clicked() {
+            logging::clear();
+        }
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.poll_background();
+        self.palette = Palette::for_theme(ui.ctx().theme());
         let status = self.controller.status();
 
-        egui::Panel::top("header")
-            .frame(style::panel_frame(ui))
-            .show(ui, |ui| self.header(ui));
+        screens::show(self, ui, &status);
 
-        egui::Panel::bottom("logs")
-            .resizable(true)
-            .default_size(170.0)
-            .min_size(80.0)
-            .frame(style::panel_frame(ui))
-            .show(ui, |ui| self.logs_panel(ui));
-
-        egui::CentralPanel::default_margins().show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("main_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.power(ui, &status);
-                    self.connection(ui, &status);
-                    ui.add_space(8.0);
-                    self.settings(ui, &status);
-                    ui.add_space(8.0);
-                });
-        });
-
-        // Keep the uptime/statistics ticking and let notices expire.
         if status.is_running() || status.is_busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
@@ -721,35 +681,28 @@ impl Drop for App {
     }
 }
 
-/// Reserves exactly `width × height` and lays `add_contents` out inside it
-/// (left-aligned, clipped), so columns line up across rows.
-fn fixed_cell(ui: &mut Ui, width: f32, height: f32, add_contents: impl FnOnce(&mut Ui)) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    // A child Ui (unlike `scope_builder`) does not allocate space in the
-    // parent again, so the parent cursor stays after the reserved rect.
-    let mut cell = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(Layout::left_to_right(Align::Center)),
+fn field_label(ui: &mut Ui, p: &Palette, text: &str, help: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(text).font(regular(12.5)).color(p.muted))
+        .on_hover_text(help);
+}
+
+/// A row whose last widget fills the remaining width. Widgets are added
+/// right to left: buttons first, then the text field.
+fn field_row(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 32.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        add_contents,
     );
-    cell.set_clip_rect(rect.intersect(ui.clip_rect()));
-    add_contents(&mut cell);
 }
 
-fn status_dot(ui: &mut Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 5.0, color);
-}
-
-fn field_label(ui: &mut Ui, text: &str, help: &str) {
-    ui.label(text).on_hover_text(help);
-}
-
-fn text_field(ui: &mut Ui, value: &mut String, hint: &str, width: f32, invalid: bool) {
+fn text_field(ui: &mut Ui, p: &Palette, value: &mut String, hint: &str, invalid: bool) {
     ui.add(
         TextEdit::singleline(value)
             .hint_text(hint)
-            .desired_width(width)
-            .text_color_opt(invalid.then_some(RED)),
+            .desired_width(ui.available_width())
+            .margin(egui::vec2(8.0, 6.0))
+            .text_color_opt(invalid.then_some(p.danger)),
     );
 }
