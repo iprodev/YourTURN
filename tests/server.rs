@@ -93,8 +93,35 @@ async fn relays_data_with_static_credentials() {
     // Statistics are refreshed once per second.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let stats = server.stats();
-    assert!(stats.total_allocations >= 1, "{stats:?}");
+    assert_eq!(stats.total_allocations, 1, "{stats:?}");
     assert!(stats.relayed_bytes > 0, "{stats:?}");
+
+    c.close().await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn long_sessions_are_counted_once() {
+    let server = TurnServer::start(&config(free_port())).await.unwrap();
+    let c = client(server.local_addr(), "alice", "wonderland").await;
+    let relay = c.allocate().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let open = server.stats();
+    assert_eq!(
+        (open.active_allocations, open.total_allocations),
+        (1, 1),
+        "{open:?}"
+    );
+
+    relay.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let closed = server.stats();
+    assert_eq!(
+        (closed.active_allocations, closed.total_allocations),
+        (0, 1),
+        "{closed:?}"
+    );
 
     c.close().await.unwrap();
     server.stop().await.unwrap();

@@ -43,6 +43,11 @@ pub struct Stats {
 struct StatsState {
     stats: Stats,
     closed_bytes: u64,
+    /// Open allocations already counted in `total_allocations`.
+    counted: HashSet<FiveTuple>,
+    /// Allocations closed since the monitor's last tick. A snapshot taken
+    /// just before they closed must not count them again.
+    recently_closed: HashSet<FiveTuple>,
 }
 
 /// A running TURN server.
@@ -235,7 +240,6 @@ impl StatsHandle {
 
 /// Polls the server for its allocations, logs new ones and updates counters.
 async fn monitor_allocations(server: Arc<Server>, stats: Arc<Mutex<StatsState>>) {
-    let mut known: HashSet<FiveTuple> = HashSet::new();
     let mut interval = tokio::time::interval(STATS_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -243,27 +247,26 @@ async fn monitor_allocations(server: Arc<Server>, stats: Arc<Mutex<StatsState>>)
         let Ok(allocations) = server.get_allocations_info(None).await else {
             return; // server closed
         };
-
-        let mut new_count = 0u64;
-        for (tuple, info) in &allocations {
-            if !known.contains(tuple) {
-                new_count += 1;
-                log::info!(
-                    "New relay session: user \"{}\" from {} -> relay {}",
-                    info.username,
-                    tuple.src_addr,
-                    info.relay_addr
-                );
-            }
-        }
-        known = allocations.keys().copied().collect();
         let active_bytes: u64 = allocations.values().map(|a| a.relayed_bytes as u64).sum();
 
-        if let Ok(mut state) = stats.lock() {
-            state.stats.active_allocations = allocations.len();
-            state.stats.total_allocations += new_count;
-            state.stats.relayed_bytes = state.closed_bytes + active_bytes;
+        let Ok(mut state) = stats.lock() else {
+            return;
+        };
+        for (tuple, info) in &allocations {
+            if state.recently_closed.contains(tuple) || !state.counted.insert(*tuple) {
+                continue;
+            }
+            state.stats.total_allocations += 1;
+            log::info!(
+                "New relay session: user \"{}\" from {} -> relay {}",
+                info.username,
+                tuple.src_addr,
+                info.relay_addr
+            );
         }
+        state.recently_closed.clear();
+        state.stats.active_allocations = allocations.len();
+        state.stats.relayed_bytes = state.closed_bytes + active_bytes;
     }
 }
 
@@ -277,6 +280,11 @@ async fn listen_for_closed(mut rx: mpsc::Receiver<AllocationInfo>, stats: Arc<Mu
             format_bytes(info.relayed_bytes as u64)
         );
         if let Ok(mut state) = stats.lock() {
+            // Sessions shorter than one monitor tick were never seen open.
+            if !state.counted.remove(&info.five_tuple) {
+                state.stats.total_allocations += 1;
+            }
+            state.recently_closed.insert(info.five_tuple);
             // The monitor folds this into `relayed_bytes` on its next tick.
             state.closed_bytes += info.relayed_bytes as u64;
         }
