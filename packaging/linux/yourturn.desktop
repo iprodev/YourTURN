@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=YourTURN
+GenericName=TURN Server
+Comment=One-click WebRTC TURN/STUN server
+Exec=yourturn
+Icon=yourturn
+Terminal=false
+Categories=Network;Development;
+Keywords=webrtc;turn;stun;relay;
+StartupWMClass=yourturn

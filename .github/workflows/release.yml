@@ -1,0 +1,221 @@
+name: Release
+
+# Builds ready-to-run binaries for Windows, Linux and macOS and attaches them
+# to the GitHub Release of the tag.
+#
+# Triggered by:
+#   * pushing a tag like v1.2.3            (git tag v1.2.3 && git push origin v1.2.3)
+#   * publishing a release with a new tag  (GitHub → Releases → Draft a new release)
+#   * running it manually (Actions → Release → Run workflow):
+#       - with a tag name  → (re)builds that tag and updates its release
+#       - with no tag      → test build only; files are kept as workflow
+#                            artifacts and nothing is published
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build and publish, e.g. v0.1.0. Leave empty for a test build."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Empty for manual test builds.
+  TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - name: linux-x86_64-headless
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            headless: true
+          - name: macos-universal
+            os: macos-14
+            target: universal
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG || github.ref }}
+
+      - name: Determine version
+        shell: bash
+        run: |
+          if [ -z "$TAG" ]; then
+            VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+            echo "::notice::Test build of $VERSION (no tag) — nothing will be published."
+            echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$TAG' is not a version tag like v1.2.3"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          CURRENT=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "$CURRENT" != "$VERSION" ]; then
+            echo "::warning::Cargo.toml says $CURRENT but the tag is $TAG; building as $VERSION."
+            perl -0pi -e "s/^version = \"[^\"]*\"/version = \"$VERSION\"/m" Cargo.toml
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'universal' && 'x86_64-apple-darwin,aarch64-apple-darwin' || matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build
+        if: matrix.target != 'universal'
+        shell: bash
+        run: |
+          FEATURES=""
+          if [ "${{ matrix.headless }}" = "true" ]; then FEATURES="--no-default-features"; fi
+          cargo build --release --target ${{ matrix.target }} $FEATURES
+
+      - name: Build (macOS universal)
+        if: matrix.target == 'universal'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p target/universal/release
+          for bin in yourturn yourturn-cli; do
+            lipo -create -output target/universal/release/$bin \
+              target/aarch64-apple-darwin/release/$bin \
+              target/x86_64-apple-darwin/release/$bin
+          done
+          lipo -archs target/universal/release/yourturn
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/yourturn-cli"
+          "$BIN" --version
+          "$BIN" info --config "$RUNNER_TEMP/yourturn.toml" --format urls
+
+      - name: Package
+        shell: bash
+        run: |
+          NAME="yourturn-${VERSION}-${{ matrix.name }}"
+          OUT="dist/$NAME"
+          BIN="target/${{ matrix.target }}/release"
+          mkdir -p "$OUT"
+          cp README.md LICENSE "$OUT/"
+          cp docs/GUIDE.fa.md "$OUT/GUIDE.fa.md"
+          case "${{ matrix.name }}" in
+            windows-*)
+              cp "$BIN/yourturn.exe" "$OUT/YourTURN.exe"
+              cp "$BIN/yourturn-cli.exe" "$OUT/yourturn-cli.exe"
+              (cd dist && 7z a -tzip "$NAME.zip" "$NAME" > /dev/null)
+              ;;
+            macos-*)
+              APP="$OUT/YourTURN.app"
+              mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+              cp "$BIN/yourturn" "$APP/Contents/MacOS/yourturn"
+              cp assets/icon.icns "$APP/Contents/Resources/YourTURN.icns"
+              sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+              codesign --force --deep --sign - "$APP"
+              cp "$BIN/yourturn" "$OUT/yourturn"
+              (cd dist && ditto -c -k --keepParent "$NAME" "$NAME.zip")
+              ;;
+            *-headless)
+              cp "$BIN/yourturn" "$OUT/yourturn"
+              (cd dist && tar -czf "$NAME.tar.gz" "$NAME")
+              ;;
+            linux-*)
+              cp "$BIN/yourturn" "$OUT/yourturn"
+              cp packaging/linux/yourturn.desktop packaging/linux/install.sh "$OUT/"
+              chmod +x "$OUT/install.sh" "$OUT/yourturn"
+              cp assets/icon-256.png "$OUT/yourturn.png"
+              (cd dist && tar -czf "$NAME.tar.gz" "$NAME")
+              ;;
+          esac
+          ls -la dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    # Manual runs without a tag are test builds: keep the artifacts only.
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${TAG#v}"
+          cat > notes.md <<EOF
+          ## Downloads
+
+          | System | File |
+          |---|---|
+          | Windows 10/11 (64-bit) | \`yourturn-${VERSION}-windows-x86_64.zip\` |
+          | macOS 11+ (Apple Silicon & Intel) | \`yourturn-${VERSION}-macos-universal.zip\` |
+          | Linux desktop (x86_64) | \`yourturn-${VERSION}-linux-x86_64.tar.gz\` |
+          | Linux desktop (ARM64) | \`yourturn-${VERSION}-linux-aarch64.tar.gz\` |
+          | Linux server, no GUI, static (x86_64) | \`yourturn-${VERSION}-linux-x86_64-headless.tar.gz\` |
+
+          Unzip and run — no installation or extra software needed. See the README for details.
+
+          EOF
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $TAG exists; uploading assets."
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "YourTURN $TAG" --notes-file notes.md --generate-notes
+          fi
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber

@@ -1,0 +1,213 @@
+//! A tiny logger that keeps recent lines in memory (for the GUI) and can echo
+//! them to stderr (for the CLI). Messages from the protocol libraries are
+//! limited to warnings unless verbose mode is on.
+
+use std::collections::VecDeque;
+use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use log::{Level, LevelFilter, Log, Metadata, Record};
+
+/// Maximum number of lines kept in memory.
+pub const MAX_LINES: usize = 2000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    /// Local time, `HH:MM:SS`.
+    pub time: String,
+    pub level: Level,
+    pub message: String,
+}
+
+impl LogLine {
+    pub fn to_text(&self) -> String {
+        format!("{} {:<5} {}", self.time, self.level, self.message)
+    }
+}
+
+struct Buffer {
+    lines: VecDeque<LogLine>,
+    /// Incremented on every change so readers can cheaply detect updates.
+    generation: u64,
+}
+
+type Listener = Box<dyn Fn() + Send + Sync>;
+
+struct Logger {
+    buffer: Mutex<Buffer>,
+    echo: AtomicBool,
+    verbose: AtomicBool,
+    listener: Mutex<Option<Listener>>,
+}
+
+static LOGGER: OnceLock<Logger> = OnceLock::new();
+
+fn logger() -> &'static Logger {
+    LOGGER.get_or_init(|| Logger {
+        buffer: Mutex::new(Buffer {
+            lines: VecDeque::with_capacity(256),
+            generation: 0,
+        }),
+        echo: AtomicBool::new(false),
+        verbose: AtomicBool::new(false),
+        listener: Mutex::new(None),
+    })
+}
+
+/// Installs the logger (idempotent).
+///
+/// * `echo` – also print every line to stderr (CLI mode).
+/// * `verbose` – include debug output and library info messages.
+pub fn init(echo: bool, verbose: bool) {
+    let l = logger();
+    l.echo.store(echo, Ordering::Relaxed);
+    l.verbose.store(verbose, Ordering::Relaxed);
+    // Ignore the error if a logger is already installed (e.g. in tests).
+    let _ = log::set_logger(l);
+    log::set_max_level(if verbose {
+        LevelFilter::Debug
+    } else {
+        LevelFilter::Info
+    });
+}
+
+/// Registers a callback invoked after each new line (the GUI uses it to
+/// request a repaint).
+pub fn set_listener(listener: impl Fn() + Send + Sync + 'static) {
+    *lock(&logger().listener) = Some(Box::new(listener));
+}
+
+/// Current generation counter; changes whenever lines are added or cleared.
+pub fn generation() -> u64 {
+    lock(&logger().buffer).generation
+}
+
+/// A copy of the buffered lines together with the generation they belong to.
+pub fn snapshot() -> (u64, Vec<LogLine>) {
+    let buffer = lock(&logger().buffer);
+    (buffer.generation, buffer.lines.iter().cloned().collect())
+}
+
+/// All buffered lines as plain text.
+pub fn text() -> String {
+    let buffer = lock(&logger().buffer);
+    buffer
+        .lines
+        .iter()
+        .map(LogLine::to_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn clear() {
+    let mut buffer = lock(&logger().buffer);
+    buffer.lines.clear();
+    buffer.generation += 1;
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn is_own_target(target: &str) -> bool {
+    target == "yourturn" || target.starts_with("yourturn::")
+}
+
+/// The STUN/TURN protocol libraries; their warnings are relevant to users.
+fn is_protocol_target(target: &str) -> bool {
+    let krate = target.split("::").next().unwrap_or_default();
+    matches!(krate, "turn" | "stun" | "webrtc_util")
+}
+
+impl Log for Logger {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        let verbose = self.verbose.load(Ordering::Relaxed);
+        let target = metadata.target();
+        let max = if is_own_target(target) {
+            if verbose {
+                Level::Debug
+            } else {
+                Level::Info
+            }
+        } else if is_protocol_target(target) {
+            if verbose {
+                Level::Info
+            } else {
+                Level::Warn
+            }
+        } else if verbose {
+            // Windowing/graphics libraries are noisy; keep them quiet.
+            Level::Warn
+        } else {
+            Level::Error
+        };
+        metadata.level() <= max
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let now = chrono::Local::now();
+        let mut message = record.args().to_string();
+        if !is_own_target(record.target()) {
+            let crate_name = record.target().split("::").next().unwrap_or_default();
+            message = format!("[{crate_name}] {message}");
+        }
+
+        if self.echo.load(Ordering::Relaxed) {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(
+                err,
+                "{} {:<5} {}",
+                now.format("%Y-%m-%d %H:%M:%S"),
+                record.level(),
+                message
+            );
+        }
+
+        {
+            let mut buffer = lock(&self.buffer);
+            if buffer.lines.len() >= MAX_LINES {
+                buffer.lines.pop_front();
+            }
+            buffer.lines.push_back(LogLine {
+                time: now.format("%H:%M:%S").to_string(),
+                level: record.level(),
+                message,
+            });
+            buffer.generation += 1;
+        }
+
+        if let Some(listener) = lock(&self.listener).as_ref() {
+            listener();
+        }
+    }
+
+    fn flush(&self) {
+        let _ = std::io::stderr().flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffers_lines_and_filters_libraries() {
+        init(false, false);
+        let before = generation();
+        log::info!("hello from test");
+        log::info!(target: "turn::server", "noisy library info");
+        log::warn!(target: "turn::server", "library warning");
+        log::warn!(target: "winit::platform", "windowing noise");
+        let (generation, lines) = snapshot();
+        assert!(generation > before);
+        let text: Vec<_> = lines.iter().map(|l| l.message.as_str()).collect();
+        assert!(text.contains(&"hello from test"));
+        assert!(!text.iter().any(|t| t.contains("noisy library info")));
+        assert!(!text.iter().any(|t| t.contains("windowing noise")));
+        assert!(text.contains(&"[turn] library warning"));
+    }
+}

@@ -1,0 +1,64 @@
+[package]
+name = "yourturn"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+authors = ["Hemin Chawroka Yekshava"]
+description = "A standalone, zero-setup WebRTC TURN/STUN server with a one-click desktop GUI and a CLI."
+license = "MIT"
+repository = "https://github.com/iprodev/YourTURN"
+homepage = "https://github.com/iprodev/YourTURN"
+readme = "README.md"
+build = "build.rs"
+exclude = ["/.github", "/docs/screenshots"]
+keywords = ["turn", "stun", "webrtc", "nat-traversal", "relay"]
+categories = ["network-programming", "command-line-utilities", "gui"]
+publish = false
+
+[features]
+default = ["gui"]
+# The desktop GUI. Disable it (`--no-default-features`) for a headless, CLI-only build
+# that has no windowing/graphics dependencies at all.
+gui = ["dep:eframe"]
+
+[dependencies]
+# TURN/STUN protocol implementation (pure Rust, part of the webrtc-rs project).
+turn = { version = "0.17", features = ["metrics"] }
+stun = "0.17"
+webrtc-util = { version = "0.17", default-features = false, features = ["conn", "vnet"] }
+
+tokio = { version = "1.40", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "1"
+directories = "6"
+if-addrs = "0.15"
+log = { version = "0.4", features = ["std"] }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Same versions the `turn` crate already uses, so nothing is compiled twice.
+rand = "0.9"
+ring = "0.17"
+base64 = "0.22"
+
+eframe = { version = "0.37", optional = true, default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "clipboard",
+    "x11",
+    "wayland",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[build-dependencies]
+# Only used when the target is Windows (icon + version info), see build.rs.
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
