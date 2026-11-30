@@ -7,7 +7,6 @@ authors = ["Hemin Chawroka Yekshava"]
 description = "A standalone, zero-setup WebRTC TURN/STUN server with a one-click desktop GUI and a CLI."
 license = "MIT"
 repository = "https://github.com/iprodev/YourTURN"
-homepage = "https://github.com/iprodev/YourTURN"
 readme = "README.md"
 build = "build.rs"
 exclude = ["/.github", "/docs/screenshots"]

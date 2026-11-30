@@ -33,17 +33,15 @@ android {
         }
     }
 
-    signingConfigs {
-        create("release") {
-            if (keystoreFile != null && file(keystoreFile).exists()) {
-                storeFile = file(keystoreFile)
-                storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").orNull
-                keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").orNull
-                keyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").orNull
-            } else {
-                initWith(getByName("debug"))
-            }
+    val releaseSigning = if (keystoreFile != null && file(keystoreFile).exists()) {
+        signingConfigs.create("release") {
+            storeFile = file(keystoreFile)
+            storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").orNull
+            keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").orNull
+            keyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").orNull
         }
+    } else {
+        null
     }
 
     buildTypes {
@@ -51,7 +49,8 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("release")
+            // The debug key is created automatically when needed.
+            signingConfig = releaseSigning ?: signingConfigs.getByName("debug")
         }
     }
 
@@ -90,7 +89,7 @@ dependencies {
 val rustAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
 val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
 
-val buildRust by tasks.registering(Exec::class) {
+val buildRust = tasks.register<Exec>("buildRust") {
     group = "build"
     description = "Builds libyourturn_android.so for all ABIs with cargo-ndk."
     workingDir = rootProject.file("..")
