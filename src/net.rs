@@ -63,12 +63,54 @@ pub fn detect_local_ip(ipv6: bool) -> Option<IpAddr> {
         .map(|a| a.ip())
         .filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
 
+    // On a phone sharing its connection (hotspot, USB or Bluetooth
+    // tethering), the default route usually goes over mobile data, whose
+    // address the tethered devices can't reach. Prefer the tethering address.
+    #[cfg(target_os = "android")]
+    if !ipv6 {
+        if let Some(ip) = tethering_address(&local_addresses(), routed) {
+            return Some(ip);
+        }
+    }
+
     routed.or_else(|| {
         local_addresses()
             .into_iter()
             .find(|a| a.ip.is_ipv6() == ipv6)
             .map(|a| a.ip)
     })
+}
+
+/// The IPv4 address of a tethering interface (Wi-Fi hotspot, USB or
+/// Bluetooth tethering), if one is up. `routed` is the address of the
+/// default route, whose interface is never a tethering interface.
+///
+/// Android names these interfaces `ap0`, `swlan0`, `softap0`, `rndis0`,
+/// `ncm0`, `bt-pan`, or `wlanN` (when the hotspot shares the Wi-Fi chip);
+/// the phone is the gateway there, so its address ends in `.1`.
+pub fn tethering_address(addrs: &[LocalAddress], routed: Option<IpAddr>) -> Option<IpAddr> {
+    let routed_iface = routed.and_then(|ip| {
+        addrs
+            .iter()
+            .find(|a| a.ip == ip)
+            .map(|a| a.interface.as_str())
+    });
+    addrs
+        .iter()
+        .filter(|a| Some(a.interface.as_str()) != routed_iface)
+        .filter_map(|a| match a.ip {
+            IpAddr::V4(v4) if v4.is_private() => Some((a, v4)),
+            _ => None,
+        })
+        .find(|(a, v4)| {
+            let name = a.interface.to_ascii_lowercase();
+            let tether = ["ap", "swlan", "softap", "rndis", "ncm", "bt-pan"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+            let shared_wifi = name.starts_with("wlan") && v4.octets()[3] == 1;
+            tether || shared_wifi
+        })
+        .map(|(a, _)| a.ip)
 }
 
 /// Public STUN servers used to discover the public (NAT) address.
@@ -186,6 +228,51 @@ mod tests {
         for ip in ["8.8.8.8", "100.128.0.1", "2001:db8::1"] {
             assert!(!is_private(&ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    fn addr(interface: &str, ip: &str) -> LocalAddress {
+        LocalAddress {
+            interface: interface.into(),
+            ip: ip.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn prefers_tethering_interfaces() {
+        let mobile: IpAddr = "10.120.4.7".parse().unwrap();
+        // Hotspot on mobile data: the hotspot address wins.
+        let list = vec![
+            addr("rmnet_data0", "10.120.4.7"),
+            addr("ap0", "192.168.43.1"),
+        ];
+        assert_eq!(
+            tethering_address(&list, Some(mobile)),
+            Some("192.168.43.1".parse().unwrap())
+        );
+        // Samsung names it swlan0; some phones reuse wlan0 for the hotspot.
+        let list = vec![addr("rmnet0", "10.120.4.7"), addr("swlan0", "172.20.10.1")];
+        assert!(tethering_address(&list, Some(mobile)).is_some());
+        let list = vec![addr("rmnet0", "10.120.4.7"), addr("wlan0", "10.84.39.1")];
+        assert_eq!(
+            tethering_address(&list, Some(mobile)),
+            Some("10.84.39.1".parse().unwrap())
+        );
+        // Plain Wi-Fi client, no hotspot: nothing to prefer.
+        let wifi: IpAddr = "192.168.1.23".parse().unwrap();
+        let list = vec![addr("wlan0", "192.168.1.23"), addr("rmnet0", "10.120.4.7")];
+        assert_eq!(tethering_address(&list, Some(wifi)), None);
+        // A router-like Wi-Fi address on the default route is not a hotspot.
+        let gw: IpAddr = "192.168.0.1".parse().unwrap();
+        assert_eq!(
+            tethering_address(&[addr("wlan0", "192.168.0.1")], Some(gw)),
+            None
+        );
+        // USB tethering.
+        let list = vec![
+            addr("rmnet0", "10.120.4.7"),
+            addr("rndis0", "192.168.42.129"),
+        ];
+        assert!(tethering_address(&list, Some(mobile)).is_some());
     }
 
     #[test]

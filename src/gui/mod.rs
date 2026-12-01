@@ -6,6 +6,7 @@
 mod screens;
 mod theme;
 mod widgets;
+mod yourfile_panel;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -23,6 +24,7 @@ use crate::info::ServerInfo;
 use crate::logging::{self, LogLine};
 use crate::net::{self, LocalAddress};
 use crate::server::{format_bytes, format_duration};
+use crate::yourfile::{normalize_app_url, DEFAULT_APP_URL};
 use crate::{APP_NAME, VERSION};
 
 use theme::{regular, semibold, Palette};
@@ -101,6 +103,10 @@ pub(crate) struct App {
     /// Colors for the current (system) theme.
     palette: Palette,
     page: Page,
+    /// The yourfile.here panel is open.
+    yourfile_open: bool,
+    /// QR code texture for the current yourfile.here link.
+    qr_cache: Option<(String, egui::TextureHandle)>,
 }
 
 impl App {
@@ -146,6 +152,8 @@ impl App {
             logs_generation: u64::MAX,
             palette: Palette::for_theme(ctx.theme()),
             page: Page::Home,
+            yourfile_open: false,
+            qr_cache: None,
         };
         app.refresh_network();
         log::info!("{APP_NAME} {VERSION} ready.");
@@ -581,6 +589,35 @@ impl App {
             });
         });
 
+        ui.add_space(12.0);
+        widgets::card(ui, &p, |ui| {
+            widgets::section_title(ui, &p, "yourfile.here");
+            ui.add_space(4.0);
+            field_label(
+                ui,
+                &p,
+                "App address",
+                "Used in yourfile.here setup links. Change it only for a self-hosted copy.",
+            );
+            let bad_url = normalize_app_url(&self.config.yourfile_url).is_err();
+            field_row(ui, |ui| {
+                text_field(
+                    ui,
+                    &p,
+                    &mut self.config.yourfile_url,
+                    DEFAULT_APP_URL,
+                    bad_url,
+                );
+            });
+            if bad_url {
+                ui.label(
+                    RichText::new("Use an address that starts with https://")
+                        .font(regular(12.0))
+                        .color(p.danger),
+                );
+            }
+        });
+
         if let Some(e) = &error {
             ui.add_space(8.0);
             ui.label(RichText::new(&e.message).color(p.danger));
@@ -663,6 +700,7 @@ impl eframe::App for App {
         let status = self.controller.status();
 
         screens::show(self, ui, &status);
+        yourfile_panel::show(self, ui.ctx(), &status);
 
         if status.is_running() || status.is_busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));

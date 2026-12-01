@@ -12,6 +12,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::config::{default_config_path, Config, RuntimeConfig};
 use crate::info::ServerInfo;
 use crate::server::TurnServer;
+use crate::yourfile::{self, RelayMode};
 use crate::{auth, logging, net, APP_NAME, VERSION};
 
 const EXAMPLES: &str = "\
@@ -21,6 +22,8 @@ Examples:
   yourturn start -p 3479 -u alice -P secret
   yourturn start --public-ip public  Announce the public IP (server behind NAT/cloud)
   yourturn info --format json        Print the iceServers JSON
+  yourturn info --format yourfile --qr
+                                     Link + QR code that sets up yourfile.here
   yourturn credentials --secret S --ttl 12h --user bob
 
 Every server option can also be set with an environment variable,
@@ -121,6 +124,18 @@ pub struct InfoArgs {
     /// Output format
     #[arg(short, long, value_enum, default_value_t = InfoFormat::Text)]
     pub format: InfoFormat,
+
+    /// How yourfile.here uses the relay (with --format yourfile) [default: the saved choice]
+    #[arg(long, value_enum)]
+    pub mode: Option<RelayMode>,
+
+    /// Address of a self-hosted yourfile.here (with --format yourfile) [default: https://yourfile.here]
+    #[arg(long, value_name = "URL")]
+    pub app_url: Option<String>,
+
+    /// Also print the link as a QR code (with --format yourfile)
+    #[arg(long)]
+    pub qr: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -133,6 +148,8 @@ pub enum InfoFormat {
     Js,
     /// Only the TURN and STUN URLs
     Urls,
+    /// A link that sets up yourfile.here to use this relay
+    Yourfile,
 }
 
 #[derive(Args, Debug)]
@@ -347,6 +364,11 @@ async fn shutdown_signal() {
 }
 
 async fn info(config_path: Option<PathBuf>, args: InfoArgs) -> anyhow::Result<()> {
+    if args.format != InfoFormat::Yourfile
+        && (args.qr || args.mode.is_some() || args.app_url.is_some())
+    {
+        bail!("--qr, --mode and --app-url only apply to --format yourfile");
+    }
     let (mut cfg, _) = load_config(config_path)?;
     let mode = args.overrides.apply(&mut cfg)?;
     let info = ServerInfo::preview(&resolve(&cfg, mode).await?);
@@ -361,8 +383,58 @@ async fn info(config_path: Option<PathBuf>, args: InfoArgs) -> anyhow::Result<()
             println!("{}", info.turn_url());
             println!("{}", info.stun_url());
         }
+        InfoFormat::Yourfile => {
+            let mode = args.mode.unwrap_or(cfg.yourfile_mode);
+            let app_url = args.app_url.as_deref().unwrap_or(&cfg.yourfile_url);
+            let link = yourfile::link_for(&info, app_url, mode).map_err(|e| anyhow!("{e}"))?;
+            if args.qr {
+                let qr = yourfile::qr_terminal(&link, ansi_colors())
+                    .ok_or_else(|| anyhow!("the link is too long for a QR code"))?;
+                println!("{qr}");
+            }
+            println!("{link}");
+            // Context goes to stderr so stdout stays just the link.
+            eprintln!(
+                "\nRelay address {}{} · mode: {mode}\n\
+                 Anyone with this link or QR code can use your relay: it includes the password.",
+                info.address(),
+                if info.relay_ip_auto {
+                    " (auto-detected)"
+                } else {
+                    ""
+                },
+            );
+        }
     }
     Ok(())
+}
+
+/// Whether stdout is a terminal that shows ANSI colors (enabled on Windows).
+fn ansi_colors() -> bool {
+    use std::io::IsTerminal;
+    if !io::stdout().is_terminal() || std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+            STD_OUTPUT_HANDLE,
+        };
+        // SAFETY: plain Win32 console calls on our own stdout handle.
+        unsafe {
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            let mut mode = 0;
+            if GetConsoleMode(handle, &mut mode) == 0 {
+                return false;
+            }
+            SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 fn interfaces() -> anyhow::Result<()> {
@@ -537,5 +609,27 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert!(Cli::try_parse_from(["yourturn"]).unwrap().command.is_none());
+
+        let cli = Cli::try_parse_from([
+            "yourturn",
+            "info",
+            "--format",
+            "yourfile",
+            "--mode",
+            "instead",
+            "--app-url",
+            "https://x.example",
+            "--qr",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Info(a)) => {
+                assert_eq!(a.format, InfoFormat::Yourfile);
+                assert_eq!(a.mode, Some(RelayMode::Instead));
+                assert_eq!(a.app_url.as_deref(), Some("https://x.example"));
+                assert!(a.qr);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

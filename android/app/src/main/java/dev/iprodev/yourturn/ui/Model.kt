@@ -17,6 +17,8 @@ data class ConfigUi(
     val relayPortMin: String = "0",
     val relayPortMax: String = "0",
     val sharedSecret: String = "",
+    val yourfileMode: String = "alongside",
+    val yourfileUrl: String = "https://yourfile.here",
 ) {
     val relayLimited: Boolean get() = (relayPortMin.toIntOrNull() ?: 0) != 0 || (relayPortMax.toIntOrNull() ?: 0) != 0
 
@@ -30,6 +32,8 @@ data class ConfigUi(
         put("relay_port_min", relayPortMin.asPort())
         put("relay_port_max", relayPortMax.asPort())
         put("shared_secret", sharedSecret)
+        put("yourfile_mode", yourfileMode)
+        put("yourfile_url", yourfileUrl)
     }.toString()
 
     companion object {
@@ -48,6 +52,8 @@ data class ConfigUi(
                 relayPortMin = o.optInt("relay_port_min", 0).toString(),
                 relayPortMax = o.optInt("relay_port_max", 0).toString(),
                 sharedSecret = o.optString("shared_secret", ""),
+                yourfileMode = o.optString("yourfile_mode", "alongside"),
+                yourfileUrl = o.optString("yourfile_url", "https://yourfile.here"),
             )
         }
     }
@@ -122,3 +128,37 @@ data class StatusUi(
 data class LogLineUi(val time: String, val level: String, val message: String)
 
 data class LocalAddress(val ip: String, val iface: String)
+
+/** How yourfile.here uses the relay, with the line shown next to each choice. */
+enum class RelayMode(val value: String, val label: String, val description: String) {
+    Alongside(
+        "alongside", "Alongside",
+        "yourfile.here uses this relay or its own when devices can't connect directly.",
+    ),
+    Instead(
+        "instead", "Instead",
+        "When devices can't connect directly, yourfile.here uses this relay only, never its own.",
+    ),
+    Always(
+        "always", "Always",
+        "Everything goes through this relay, even when devices could connect directly. " +
+            "The other device doesn't see this one's address.",
+    ),
+    ;
+
+    companion object {
+        fun of(value: String) = entries.firstOrNull { it.value == value } ?: Alongside
+    }
+}
+
+/** A yourfile.here link for the running server, or why there is none. */
+data class YourfileLink(
+    val link: String?,
+    val address: String = "",
+    val auto: Boolean = false,
+    val error: String? = null,
+    val off: Boolean = false,
+)
+
+/** QR code modules, `dark[y * size + x]`. */
+class QrCode(val size: Int, val dark: BooleanArray)

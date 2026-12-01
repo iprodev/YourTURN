@@ -94,7 +94,56 @@ async fn relays_data_with_static_credentials() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let stats = server.stats();
     assert_eq!(stats.total_allocations, 1, "{stats:?}");
-    assert!(stats.relayed_bytes > 0, "{stats:?}");
+    // "hello peer" out and "hello client" back: both directions count.
+    assert_eq!(stats.relayed_bytes, 22, "{stats:?}");
+
+    c.close().await.unwrap();
+    server.stop().await.unwrap();
+}
+
+/// The receiving side of a transfer sends almost nothing itself; its session
+/// must still show the traffic it received, while open and after it closed.
+#[tokio::test]
+async fn receiving_sessions_count_their_traffic() {
+    let server = TurnServer::start(&config(free_port())).await.unwrap();
+    let c = client(server.local_addr(), "alice", "wonderland").await;
+    let relay = c.allocate().await.unwrap();
+    let relay_addr = relay.local_addr().unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+
+    // Two bytes out install the permission, then 20 KB come back in.
+    relay.send_to(b"hi", peer_addr).await.unwrap();
+    let mut buf = [0u8; 1500];
+    tokio::time::timeout(Duration::from_secs(5), peer.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..20 {
+        peer.send_to(&[7u8; 1000], relay_addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 1000);
+    }
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let open = server.stats();
+    assert_eq!(
+        (open.active_allocations, open.relayed_bytes),
+        (1, 20_002),
+        "{open:?}"
+    );
+
+    relay.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let closed = server.stats();
+    assert_eq!(
+        (closed.active_allocations, closed.relayed_bytes),
+        (0, 20_002),
+        "{closed:?}"
+    );
 
     c.close().await.unwrap();
     server.stop().await.unwrap();

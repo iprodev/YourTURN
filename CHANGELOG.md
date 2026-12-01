@@ -4,6 +4,33 @@ All notable changes to YourTURN are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-01
+
+### Added
+- yourfile.here setup link and QR code: a **yourfile.here** button on the
+  Home screen opens a panel (a bottom sheet on Android) with the mode
+  (Alongside, Instead, Always), the QR code, **Copy link** and, on Android,
+  **Share**. The chosen mode is remembered; the yourfile.here address can be
+  changed in Settings for self-hosted copies.
+- `yourturn info --format yourfile [--mode …] [--app-url …] [--qr]` prints
+  the link, and with `--qr` the QR code in the terminal.
+- Android releases include a universal APK plus one APK each for arm64-v8a,
+  armeabi-v7a and x86_64.
+- Android: with the hotspot (or USB/Bluetooth tethering) on, the server
+  announces the hotspot address so devices on the hotspot can reach it.
+
+### Changed
+- Android: the background service also re-checks the address every 10 seconds
+  (turning the hotspot on or off does not change the default network).
+- Copied passwords and links are marked sensitive on Android 13+.
+
+### Fixed
+- Traffic now counts both directions. Before, a session only counted what its
+  device sent, so the receiving side of a transfer looked idle. The log shows
+  each closed session as "sent …, received …".
+- Android: the server no longer restarts on network changes when its address
+  is fixed by the listen address.
+
 ## [0.1.0] - 2026-11-30
 
 ### Added

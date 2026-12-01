@@ -49,4 +49,14 @@ object NativeBridge {
 
     /** Default settings with a fresh random password. */
     external fun defaults(): String
+
+    /**
+     * yourfile.here setup link for the running server and [mode]
+     * (alongside|instead|always): `{"link", "address", "auto", "mode"}` or
+     * `{"error", "off"}`. The link contains the password.
+     */
+    external fun yourfileLink(mode: String): String
+
+    /** QR modules of [text]: `{"size": n, "modules": "0110…"}`, 1 = dark. */
+    external fun qr(text: String): String
 }

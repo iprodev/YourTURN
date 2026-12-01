@@ -28,8 +28,15 @@ android {
         targetSdk = 36
         versionCode = versionNumbers[0] * 10000 + versionNumbers.getOrElse(1) { 0 } * 100 + versionNumbers.getOrElse(2) { 0 }
         versionName = appVersion
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+    }
+
+    // One APK per ABI plus a universal APK that runs everywhere.
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86_64")
+            isUniversalApk = true
         }
     }
 
@@ -66,6 +73,9 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+            // The engine is built for arm64-v8a, armeabi-v7a and x86_64 only;
+            // drop other ABIs that libraries bring along.
+            excludes += listOf("lib/x86/**", "lib/mips/**", "lib/mips64/**", "lib/riscv64/**")
         }
     }
 }

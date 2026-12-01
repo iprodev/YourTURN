@@ -5,7 +5,7 @@
 //!
 //! The library is split into a UI-independent core
 //! ([`config`], [`net`], [`auth`], [`server`], [`controller`], [`info`],
-//! [`logging`]) and the two front ends ([`cli`] and, with the `gui` feature,
+//! [`logging`], [`yourfile`]) and the two front ends ([`cli`] and, with the `gui` feature,
 //! `gui`). Both binaries call [`app::run`].
 
 pub mod app;
@@ -19,6 +19,7 @@ pub mod info;
 pub mod logging;
 pub mod net;
 pub mod server;
+pub mod yourfile;
 
 pub use config::{Config, RuntimeConfig};
 pub use info::ServerInfo;

@@ -1,6 +1,6 @@
 [package]
 name = "yourturn"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Hemin Chawroka Yekshava"]
@@ -26,9 +26,11 @@ gui = ["dep:eframe"]
 
 [dependencies]
 # TURN/STUN protocol implementation (pure Rust, part of the webrtc-rs project).
-turn = { version = "0.17", features = ["metrics"] }
+turn = "0.17"
 stun = "0.17"
 webrtc-util = { version = "0.17", default-features = false, features = ["conn", "vnet"] }
+# Needed to wrap the relay sockets, which count each session's traffic.
+async-trait = "0.1"
 
 tokio = { version = "1.40", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -44,6 +46,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rand = "0.9"
 ring = "0.17"
 base64 = "0.22"
+# QR codes for yourfile.here setup links (no image/SVG renderers needed).
+qrcode = { version = "0.15", default-features = false }
 
 eframe = { version = "0.37", optional = true, default-features = false, features = [
     "glow",

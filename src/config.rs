@@ -12,6 +12,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::net;
+use crate::yourfile::{RelayMode, DEFAULT_APP_URL};
 
 /// Standard STUN/TURN port (RFC 8489 / RFC 8656).
 pub const DEFAULT_PORT: u16 = 3478;
@@ -50,6 +51,10 @@ pub struct Config {
     /// Optional shared secret for time-limited credentials
     /// (the "TURN REST API" scheme used by coturn). Empty = disabled.
     pub shared_secret: String,
+    /// How yourfile.here should use this relay (yourfile.here setup links).
+    pub yourfile_mode: RelayMode,
+    /// Address of the yourfile.here app; change it for a self-hosted copy.
+    pub yourfile_url: String,
 }
 
 impl Default for Config {
@@ -64,6 +69,8 @@ impl Default for Config {
             relay_port_min: 0,
             relay_port_max: 0,
             shared_secret: String::new(),
+            yourfile_mode: RelayMode::default(),
+            yourfile_url: DEFAULT_APP_URL.to_owned(),
         }
     }
 }
@@ -286,7 +293,8 @@ impl Config {
         format!(
             "# YourTURN settings. Edit while the server is stopped.\n\
              # Leave `public_ip` empty to auto-detect the LAN IP.\n\
-             # Set relay_port_min/relay_port_max to 0 to let the OS pick relay ports.\n\n{body}"
+             # Set relay_port_min/relay_port_max to 0 to let the OS pick relay ports.\n\
+             # yourfile_mode: alongside | instead | always (yourfile.here setup links).\n\n{body}"
         )
     }
 
@@ -574,6 +582,10 @@ mod tests {
 
         let partial = Config::from_toml("port = 5000\nusername = \"alice\"").unwrap();
         assert_eq!(partial.port, 5000);
+        assert_eq!(partial.yourfile_mode, RelayMode::Alongside);
+        assert_eq!(partial.yourfile_url, DEFAULT_APP_URL);
+        let mode = Config::from_toml("yourfile_mode = \"always\"").unwrap();
+        assert_eq!(mode.yourfile_mode, RelayMode::Always);
         assert_eq!(partial.username, "alice");
         assert_eq!(partial.listen_address, DEFAULT_LISTEN_ADDRESS);
         assert!(!partial.password.is_empty());

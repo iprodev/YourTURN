@@ -218,6 +218,13 @@ fn home(app: &mut App, ui: &mut Ui, status: &Status) {
             });
         });
         ui.add_space(8.0);
+        if widgets::secondary_button(ui, &p, "yourfile.here", true)
+            .on_hover_text("Set up yourfile.here to use this relay with a link or QR code")
+            .clicked()
+        {
+            app.yourfile_open = true;
+        }
+        ui.add_space(8.0);
         ui.label(
             RichText::new(App::network_hint(&info))
                 .font(regular(12.0))

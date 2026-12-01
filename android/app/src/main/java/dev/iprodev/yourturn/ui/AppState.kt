@@ -3,12 +3,14 @@ package dev.iprodev.yourturn.ui
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PersistableBundle
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.runtime.getValue
@@ -57,6 +59,12 @@ class AppState(private val context: Context, private val scope: CoroutineScope) 
         private set
     var notificationsOn by mutableStateOf(true)
         private set
+    var yourfileOpen by mutableStateOf(false)
+    var yourfile by mutableStateOf<YourfileLink?>(null)
+        private set
+    var qrCode by mutableStateOf<QrCode?>(null)
+        private set
+    private var qrFor: String? = null
 
     private var logsGeneration = -1L
     private var noticeJob: Job? = null
@@ -72,6 +80,7 @@ class AppState(private val context: Context, private val scope: CoroutineScope) 
         status = StatusUi.fromJson(NativeBridge.status())
         backgroundAllowed = ignoringBatteryOptimizations()
         notificationsOn = notificationsAllowed()
+        if (yourfileOpen) refreshYourfile()
         val o = JSONObject(NativeBridge.logs(logsGeneration))
         logsGeneration = o.optLong("generation", logsGeneration)
         o.optJSONArray("lines")?.let { arr ->
@@ -157,10 +166,64 @@ class AppState(private val context: Context, private val scope: CoroutineScope) 
         }
     }
 
-    fun copy(what: String, text: String) {
-        val clipboard = context.getSystemService(ClipboardManager::class.java)
-        clipboard.setPrimaryClip(ClipData.newPlainText(what, text))
+    /** [sensitive] hides the text in Android's clipboard preview (passwords, links). */
+    fun copy(what: String, text: String, sensitive: Boolean = false) {
+        val clip = ClipData.newPlainText(what, text)
+        if (sensitive) {
+            val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ClipDescription.EXTRA_IS_SENSITIVE
+            } else {
+                "android.content.extra.IS_SENSITIVE"
+            }
+            clip.description.extras = PersistableBundle().apply { putBoolean(key, true) }
+        }
+        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
         show("Copied $what")
+    }
+
+    // --------------------------------------------------------- yourfile.here
+
+    fun openYourfile() {
+        yourfileOpen = true
+        refreshYourfile()
+    }
+
+    fun setYourfileMode(mode: RelayMode) {
+        updateConfig(config.copy(yourfileMode = mode.value))
+        refreshYourfile()
+    }
+
+    private fun refreshYourfile() {
+        val o = JSONObject(NativeBridge.yourfileLink(config.yourfileMode))
+        val link = o.optString("link").takeIf { it.isNotEmpty() }
+        yourfile = YourfileLink(
+            link = link,
+            address = o.optString("address"),
+            auto = o.optBoolean("auto"),
+            error = o.optString("error").takeIf { it.isNotEmpty() },
+            off = o.optBoolean("off"),
+        )
+        if (link != qrFor) {
+            qrFor = link
+            qrCode = link?.let { parseQr(NativeBridge.qr(it)) }
+        }
+    }
+
+    private fun parseQr(json: String): QrCode? {
+        val o = JSONObject(json)
+        val size = o.optInt("size")
+        val modules = o.optString("modules")
+        if (size == 0 || modules.length != size * size) return null
+        return QrCode(size, BooleanArray(modules.length) { modules[it] == '1' })
+    }
+
+    fun shareLink(link: String) {
+        val send = Intent(Intent.ACTION_SEND)
+            .setType("text/plain")
+            .putExtra(Intent.EXTRA_TEXT, link)
+        context.startActivity(
+            Intent.createChooser(send, "Share yourfile.here link").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
     }
 
     fun copyLogs() = copy("logs", NativeBridge.logsText())

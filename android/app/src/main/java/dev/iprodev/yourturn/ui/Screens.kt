@@ -66,6 +66,7 @@ fun YourTurnScreen(state: AppState, requestNotifications: () -> Unit) {
             }
         }
     }
+    if (state.yourfileOpen) YourfileSheet(state)
 }
 
 @Composable
@@ -180,7 +181,7 @@ private fun HomePage(state: AppState, requestNotifications: () -> Unit) {
                 KvRow("STUN URL", info.stunUrl, { state.copy("STUN URL", info.stunUrl) })
                 KvRow("Username", info.username, { state.copy("username", info.username) })
                 KvRow(
-                    "Password", info.password, { state.copy("password", info.password) },
+                    "Password", info.password, { state.copy("password", info.password, sensitive = true) },
                     secretShown = state.showPassword, onToggleSecret = { state.showPassword = !state.showPassword },
                 )
                 Spacer(Modifier.height(10.dp))
@@ -192,6 +193,8 @@ private fun HomePage(state: AppState, requestNotifications: () -> Unit) {
                         state.copy("JavaScript snippet", info.js)
                     }
                 }
+                Spacer(Modifier.height(8.dp))
+                SecondaryButton("yourfile.here", Modifier.fillMaxWidth()) { state.openYourfile() }
                 Spacer(Modifier.height(10.dp))
                 val hint = if (info.lanOnly) {
                     "Reachable from your local network (Wi-Fi). For internet clients, forward UDP port " +
@@ -323,6 +326,21 @@ private fun SettingsPage(state: AppState) {
                 )
                 SmallButton(if (state.showSecret) "Hide" else "Show") { state.showSecret = !state.showSecret }
             }
+        }
+
+        Card {
+            SectionTitle("yourfile.here")
+            FieldLabel("App address")
+            val badUrl = !(c.yourfileUrl.trim().startsWith("https://") || c.yourfileUrl.trim().startsWith("http://")) ||
+                c.yourfileUrl.trim().trimEnd('/').substringAfter("://").isEmpty()
+            FieldBox(
+                c.yourfileUrl, { state.updateConfig(c.copy(yourfileUrl = it.trim())) }, Modifier.fillMaxWidth(),
+                hint = "https://yourfile.here", enabled = enabled, isError = badUrl,
+            )
+            Text(
+                if (badUrl) "Use an address that starts with https://" else "Change it only for a self-hosted copy.",
+                color = if (badUrl) p.danger else p.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
+            )
         }
 
         if (error != null) Text(error.message, color = p.danger, fontSize = 14.sp)

@@ -17,6 +17,7 @@ use yourturn::config::{generate_password, Config, GENERATED_PASSWORD_LEN};
 use yourturn::controller::{Controller, Status};
 use yourturn::info::ServerInfo;
 use yourturn::server::{format_bytes, format_duration};
+use yourturn::yourfile::{self, RelayMode};
 use yourturn::{logging, net};
 
 struct Bridge {
@@ -367,5 +368,58 @@ pub extern "system" fn Java_dev_iprodev_yourturn_NativeBridge_defaults(
     _this: JClass,
 ) -> jstring {
     let out = guard(|| serde_json::to_string(&Config::default()).unwrap_or_default());
+    ret(&mut env, out)
+}
+
+/// yourfile.here setup link for the running server:
+/// `{"link", "address", "auto", "mode"}`, or `{"error", "off"}`.
+/// The link contains the password and is never logged.
+#[no_mangle]
+pub extern "system" fn Java_dev_iprodev_yourturn_NativeBridge_yourfileLink(
+    mut env: JNIEnv,
+    _this: JClass,
+    mode: JString,
+) -> jstring {
+    let mode = read(&mut env, &mode);
+    let out = guard(|| {
+        let b = match bridge() {
+            Ok(b) => b,
+            Err(e) => return json!({ "error": e, "off": false }).to_string(),
+        };
+        let Status::Running { info, .. } = b.controller.status() else {
+            return json!({ "error": "Turn the server on first.", "off": true }).to_string();
+        };
+        let config = load_config(b);
+        let mode = RelayMode::parse(&mode).unwrap_or(config.yourfile_mode);
+        match yourfile::link_for(&info, &config.yourfile_url, mode) {
+            Ok(link) => json!({
+                "link": link,
+                "address": info.address(),
+                "auto": info.relay_ip_auto,
+                "mode": mode.as_str(),
+            })
+            .to_string(),
+            Err(e) => json!({ "error": e.to_string(), "off": false }).to_string(),
+        }
+    });
+    ret(&mut env, out)
+}
+
+/// QR code modules for `text`: `{"size": n, "modules": "0110…"}` (row by
+/// row, 1 = dark, no quiet zone) or `{}` if the text does not fit.
+#[no_mangle]
+pub extern "system" fn Java_dev_iprodev_yourturn_NativeBridge_qr(
+    mut env: JNIEnv,
+    _this: JClass,
+    text: JString,
+) -> jstring {
+    let text = read(&mut env, &text);
+    let out = guard(|| match yourfile::qr_modules(&text) {
+        Some((size, dark)) => {
+            let modules: String = dark.iter().map(|&d| if d { '1' } else { '0' }).collect();
+            json!({ "size": size, "modules": modules }).to_string()
+        }
+        None => "{}".to_owned(),
+    });
     ret(&mut env, out)
 }

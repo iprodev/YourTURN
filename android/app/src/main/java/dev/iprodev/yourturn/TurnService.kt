@@ -95,6 +95,7 @@ class TurnService : Service() {
     /** Updates the notification and reacts to the server stopping or failing. */
     private suspend fun watchStatus() {
         var seenRunning = false
+        var tick = 0
         while (scope.isActive) {
             val status = JSONObject(NativeBridge.status())
             when (status.optString("state")) {
@@ -103,6 +104,9 @@ class TurnService : Service() {
                     val info = status.getJSONObject("info")
                     val stats = status.getJSONObject("stats")
                     lastRelayIp = info.optString("relayIp")
+                    // Turning the hotspot on or off doesn't change the default
+                    // network, so also look at the address every 10 seconds.
+                    if (++tick % 5 == 0 && restartJob?.isActive != true) scheduleRestartIfAddressChanged()
                     val sessions = stats.optInt("sessions")
                     val text = "${info.optString("address")} · $sessions session" +
                         (if (sessions == 1) "" else "s") + " · ${stats.optString("traffic")}"
@@ -187,10 +191,10 @@ class TurnService : Service() {
         restartJob?.cancel()
         restartJob = scope.launch {
             delay(3000) // let the network settle
-            val config = JSONObject(NativeBridge.loadConfig())
-            if (config.optString("public_ip").isNotBlank()) return@launch // fixed address
             val status = JSONObject(NativeBridge.status())
             if (status.optString("state") != "running") return@launch
+            // Only an auto-detected address follows the network.
+            if (status.optJSONObject("info")?.optBoolean("relayIpAuto") != true) return@launch
             val lanIp = JSONObject(NativeBridge.network()).optString("lanIp", "")
             if (lanIp.isEmpty() || lanIp == "null" || lanIp == lastRelayIp) return@launch
             NativeBridge.stop()

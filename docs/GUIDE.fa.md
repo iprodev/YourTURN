@@ -119,13 +119,16 @@ cd android
 Gradle خودش اول موتور Rust را برای سه معماری (arm64-v8a، armeabi-v7a، x86_64) می‌سازد و بعد APK را. خروجی:
 
 ```
-android/app/build/outputs/apk/debug/app-debug.apk
+android/app/build/outputs/apk/debug/app-universal-debug.apk      همهٔ معماری‌ها
+android/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk     ARM 64 بیتی
+android/app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk    ARM 32 بیتی
+android/app/build/outputs/apk/debug/app-x86_64-debug.apk         x86_64
 ```
 
 نصب روی گوشیِ وصل به کامپیوتر:
 
 ```sh
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/debug/app-universal-debug.apk
 ```
 
 پوشهٔ `android` را می‌توانید مستقیم در Android Studio باز کنید. اگر کتابخانهٔ Rust تغییری نکرده، با `-PskipRust` ساختش را رد کنید تا Build سریع‌تر شود.
@@ -168,8 +171,44 @@ export ANDROID_KEYSTORE_PASSWORD=...
 export ANDROID_KEY_ALIAS=yourturn
 export ANDROID_KEY_PASSWORD=...
 ./gradlew assembleRelease
-# -> app/build/outputs/apk/release/app-release.apk
+# -> app/build/outputs/apk/release/app-{universal,arm64-v8a,armeabi-v7a,x86_64}-release.apk
 ```
+
+---
+
+## ۳-ج. استفاده با yourfile.here
+
+[yourfile.here](https://yourfile.here) می‌تواند فایل‌ها را از طریق relay خودتان بفرستد. YourTURN یک لینک و QR کد می‌سازد که این تنظیم را با یک اسکن انجام می‌دهد.
+
+### در برنامه (دسکتاپ و اندروید)
+
+1. سرور را روشن کنید و در صفحهٔ Home دکمهٔ **yourfile.here** را بزنید. اگر سرور خاموش باشد، پیام «Turn the server on first.» نمایش داده می‌شود.
+2. حالت را انتخاب کنید:
+   - **Alongside**: وقتی دستگاه‌ها مستقیم وصل نشوند، yourfile.here از این relay یا relay خودش استفاده می‌کند.
+   - **Instead**: وقتی دستگاه‌ها مستقیم وصل نشوند، فقط از این relay استفاده می‌کند و هیچ‌وقت از relay خودش نه.
+   - **Always**: همه چیز از این relay می‌گذرد، حتی وقتی اتصال مستقیم ممکن است. دستگاه مقابل آدرس این دستگاه را نمی‌بیند.
+3. QR کد را با دستگاه دیگر اسکن کنید، یا با **Copy link** لینک را کپی کنید. در اندروید دکمهٔ **Share** هم هست. yourfile.here آدرس relay را نشان می‌دهد و می‌پرسد «Use this relay on this device?». با زدن **Use it** آن را ذخیره می‌کند و فوراً تست می‌کند. اگر درست کار کند، «It works.» را می‌بینید.
+
+حالت انتخاب‌شده در تنظیمات ذخیره می‌شود.
+
+### نکته‌ها
+
+- لینک همان آدرسی را دارد که سرور اعلام می‌کند و این آدرس در پنل نمایش داده می‌شود. اگر روی شبکهٔ اشتباه است (VPN، یا Ethernet به‌جای Wi-Fi)، **Public IP** را در Settings عوض کنید.
+- **هر کس لینک یا QR کد را داشته باشد می‌تواند از relay شما استفاده کند، چون رمز داخل آن است.** فقط با دستگاه‌های خودتان به اشتراک بگذارید. برای باطل کردن لینک‌های قبلی، رمز را عوض کنید.
+- لینک همیشه نام کاربری و رمز ثابت را دارد. اطلاعات ورود موقتِ ساخته‌شده با shared secret در لینک نمی‌آیند، چون منقضی می‌شوند و لینک از کار می‌افتد.
+- اگر دستگاهی به relay نرسید، روی کامپیوتر به YourTURN در فایروال اجازه بدهید. روی گوشی، دستگاه دیگر باید روی همان Wi-Fi یا هات‌اسپات باشد.
+- روی اندروید، وقتی هات‌اسپات (یا اشتراک اینترنت با USB یا بلوتوث) روشن است، سرور آدرس هات‌اسپات را اعلام می‌کند تا دستگاه‌های وصل به هات‌اسپات به آن برسند.
+- اگر نسخهٔ خودمیزبان yourfile.here دارید، آدرسش را در **Settings ← yourfile.here ← App address** بگذارید.
+
+### در خط فرمان (برای سرورهای بدون صفحه‌نمایش)
+
+```sh
+yourturn info --format yourfile --qr               # QR کد در ترمینال + لینک
+yourturn info --format yourfile --mode always       # فقط لینک (برای اسکریپت)
+yourturn info --format yourfile --app-url https://files.example.org
+```
+
+QR کد با کاراکترهای نیم‌بلوک یونیکد کشیده می‌شود. اگر ترمینال رنگ را پشتیبانی کند، سیاه روی سفید نمایش داده می‌شود. لینک فقط در خروجی استاندارد چاپ می‌شود و هیچ‌وقت در لاگ نوشته نمی‌شود.
 
 ---
 
@@ -228,12 +267,17 @@ cargo clippy --all-targets --no-default-features -- -D warnings
    | `yourturn-X.Y.Z-linux-x86_64.tar.gz` | لینوکس دسکتاپ ۶۴ بیتی (به‌همراه `install.sh`) |
    | `yourturn-X.Y.Z-linux-aarch64.tar.gz` | لینوکس ARM64 |
    | `yourturn-X.Y.Z-linux-x86_64-headless.tar.gz` | سرور لینوکس، بدون GUI، کاملاً استاتیک |
-   | `yourturn-X.Y.Z-android.apk` | اندروید 8.0 به بعد (با کلید شما امضا می‌شود؛ بخش ۳-ب) |
+   | `yourturn-X.Y.Z-android-universal.apk` | اندروید 8.0 به بعد، همهٔ گوشی‌ها (اگر مطمئن نیستید این را نصب کنید) |
+   | `yourturn-X.Y.Z-android-arm64-v8a.apk` | اندروید ARM 64 بیتی (بیشتر گوشی‌ها) |
+   | `yourturn-X.Y.Z-android-armeabi-v7a.apk` | اندروید ARM 32 بیتی (گوشی‌های قدیمی‌تر) |
+   | `yourturn-X.Y.Z-android-x86_64.apk` | اندروید x86_64 (شبیه‌سازها و کروم‌بوک‌ها) |
    | `SHA256SUMS.txt` | چک‌سام همهٔ فایل‌ها |
 
 3. اگر Release آن تگ وجود نداشته باشد آن را با یادداشت‌های خودکار می‌سازد و فایل‌ها را به آن پیوست می‌کند.
 
 ### روش ۱: از ترمینال (پیشنهادی)
+
+نسخهٔ اپ اندروید هم از `Cargo.toml` خوانده می‌شود. پس فقط همین یک جا را عوض کنید (نسخهٔ `android/native/Cargo.toml` را هم برای یکدستی هم‌زمان بالا ببرید).
 
 ```sh
 # ۱. نسخه را در Cargo.toml عوض کنید:  version = "0.2.0"
@@ -299,6 +343,7 @@ src/auth.rs             احراز هویت ثابت و موقت
 src/config.rs           تنظیمات، اعتبارسنجی و ذخیره
 src/net.rs              تشخیص IP شبکهٔ محلی و IP عمومی
 src/info.rs             آدرس‌های اتصال، JSON و کد جاوااسکریپت
+src/yourfile.rs         لینک و QR کد تنظیم yourfile.here
 src/logging.rs          لاگ برای GUI و CLI
 tests/server.rs         تست‌های end-to-end
 android/native/         پل JNI به زبان Rust برای اندروید

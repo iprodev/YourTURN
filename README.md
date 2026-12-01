@@ -34,6 +34,7 @@
 - **Full CLI** for servers, scripts and containers (`yourturn start`), with environment-variable support.
 - **Time-limited credentials** (TURN REST API, compatible with coturn's `use-auth-secret`) alongside a static user.
 - **Public IP detection** via STUN for servers behind NAT or in the cloud, and an optional **relay port range** for firewalls.
+- **One-scan setup for [yourfile.here](https://yourfile.here):** a link and QR code that point yourfile.here at your relay.
 - **Cross-platform:** Windows, macOS (Apple Silicon & Intel), Linux (x86_64 & ARM64), a fully static headless Linux build, and **Android** with a background service.
 - Pure Rust, built on the [`turn`](https://crates.io/crates/turn) crate from the webrtc-rs project.
 
@@ -47,7 +48,8 @@ Get the latest build from the **[Releases page](https://github.com/iprodev/YourT
 | macOS 11+ (Apple Silicon & Intel) | `yourturn-<version>-macos-universal.zip` | Unzip, move **YourTURN.app** to Applications, open it |
 | Linux desktop (x86_64 / ARM64) | `yourturn-<version>-linux-<arch>.tar.gz` | Extract, run `./yourturn` (or `./install.sh` for a menu entry) |
 | Linux server, no GUI (static) | `yourturn-<version>-linux-x86_64-headless.tar.gz` | Extract, run `./yourturn start` |
-| Android 8.0+ | `yourturn-<version>-android.apk` | Open the file on the phone and install it |
+| Android 8.0+, any phone | `yourturn-<version>-android-universal.apk` | Open the file on the phone and install it |
+| Android, one architecture | `…-android-arm64-v8a.apk` (most phones), `…-android-armeabi-v7a.apk` (older 32-bit phones), `…-android-x86_64.apk` (emulators, Chromebooks) | Smaller download; pick the universal APK if unsure |
 
 Each release also has a `SHA256SUMS.txt` file.
 
@@ -74,7 +76,9 @@ The Android app runs the same Rust engine as the desktop version.
 - Requires Android 8.0 or newer. Allow notifications when asked so you can see the server status.
 - Other devices usually reach the phone over **Wi-Fi**. Mobile data networks almost always block incoming connections.
 
-Install: download `yourturn-<version>-android.apk` on the phone, open it and allow installing from your browser/file manager when Android asks.
+- **Hotspot:** when the phone shares its connection (Wi-Fi hotspot, USB or Bluetooth tethering), the server announces the hotspot address, so devices that joined the hotspot can reach it.
+
+Install: download `yourturn-<version>-android-universal.apk` on the phone (or the smaller APK for its architecture), open it and allow installing from your browser/file manager when Android asks.
 
 ## Using the command line
 
@@ -82,7 +86,7 @@ Running `yourturn` without a command opens the desktop app. With a command it wo
 
 ```text
 yourturn start [options]     Run the server in the terminal until Ctrl+C (alias: run)
-yourturn info [--format F]   Print connection info: text | json | js | urls
+yourturn info [--format F]   Print connection info: text | json | js | urls | yourfile
 yourturn interfaces          List network addresses (alias: ips)
 yourturn public-ip           Detect the public IP via public STUN servers
 yourturn config [show|path|reset]
@@ -114,9 +118,39 @@ yourturn start -p 3479 -u alice -P 's3cret' --save
 yourturn start --public-ip public --relay-ports 49160-49200
 YOURTURN_PASSWORD=s3cret yourturn start          # e.g. in Docker / systemd
 yourturn info --format json                      # just the iceServers array
+yourturn info --format yourfile --qr             # yourfile.here setup link + QR code
 ```
 
 **Windows note:** `YourTURN.exe` is a windowed program, so a terminal does not wait for it to finish. For scripts, services and terminals use **`yourturn-cli.exe`** from the same zip — identical features, but a regular console program.
+
+## Use with yourfile.here
+
+[yourfile.here](https://yourfile.here) can send files through your own relay. YourTURN makes a link and QR code that set it up in one step:
+
+1. Turn the server on and press **yourfile.here** on the Home screen (on Android it opens a sheet with a **Share** button too).
+2. Choose how yourfile.here should use the relay:
+   - **Alongside** — yourfile.here uses this relay or its own when devices can't connect directly.
+   - **Instead** — when devices can't connect directly, yourfile.here uses this relay only, never its own.
+   - **Always** — everything goes through this relay, even when devices could connect directly. The other device doesn't see this one's address.
+3. Scan the QR code with the other device, or copy/share the link. yourfile.here shows the relay, asks *Use this relay on this device?*, saves it on **Use it** and immediately tests it ("It works.").
+
+The choice is remembered. Good to know:
+
+- The link uses the address the server announces (shown in the panel). If it is on the wrong network (VPN, Ethernet instead of Wi-Fi), set the **Public IP** in Settings.
+- **Anyone with the link or QR code can use your relay: it includes the password.** Share it only with your own devices. Change the password to revoke old links.
+- The link always carries the static username and password. Time-limited credentials from the shared secret are never used, because they would expire.
+- If a device can't reach the relay, allow YourTURN through the computer's firewall (on Android: use the same Wi-Fi or hotspot).
+- For a self-hosted copy of yourfile.here, set its address in **Settings → yourfile.here → App address**.
+
+On a headless server:
+
+```sh
+yourturn info --format yourfile --qr                  # QR code in the terminal + the link
+yourturn info --format yourfile --mode always          # just the link (for scripts)
+yourturn info --format yourfile --app-url https://files.example.org
+```
+
+The QR code is drawn with Unicode half blocks, in black on white when the terminal supports colors. The link is printed to stdout and never written to the log.
 
 ## Connecting from WebRTC
 
@@ -265,6 +299,7 @@ src/
   config.rs          settings, validation, persistence
   net.rs             interface/LAN IP detection, public IP via STUN
   info.rs            connection URLs, iceServers JSON, JS snippet
+  yourfile.rs        yourfile.here setup links and QR codes
   logging.rs         in-memory log for the GUI, stderr for the CLI
 tests/server.rs      end-to-end tests (relay data, restarts, auth)
 android/
