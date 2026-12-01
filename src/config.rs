@@ -16,6 +16,8 @@ use crate::yourfile::{RelayMode, DEFAULT_APP_URL};
 
 /// Standard STUN/TURN port (RFC 8489 / RFC 8656).
 pub const DEFAULT_PORT: u16 = 3478;
+/// Standard TURN-over-TLS port (RFC 8656).
+pub const DEFAULT_TLS_PORT: u16 = 5349;
 pub const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0";
 pub const DEFAULT_USERNAME: &str = "yourturn";
 pub const DEFAULT_REALM: &str = "yourturn";
@@ -51,6 +53,21 @@ pub struct Config {
     /// Optional shared secret for time-limited credentials
     /// (the "TURN REST API" scheme used by coturn). Empty = disabled.
     pub shared_secret: String,
+    /// Also accept TURN over TCP on the same port, for networks that block
+    /// UDP.
+    pub tcp: bool,
+    /// TCP port for TURN over TLS (`turns:`).
+    pub tls_port: u16,
+    /// PEM certificate (chain) file for TURN over TLS. Empty = TLS off.
+    pub tls_cert: String,
+    /// PEM private key file for TURN over TLS.
+    pub tls_key: String,
+    /// Host name in `turns:` URLs; it must match the certificate. Empty = the
+    /// relay IP.
+    pub domain: String,
+    /// Desktop app: closing the window while the server runs keeps it
+    /// running in the background (tray icon).
+    pub background: bool,
     /// How yourfile.here should use this relay (yourfile.here setup links).
     pub yourfile_mode: RelayMode,
     /// Address of the yourfile.here app; change it for a self-hosted copy.
@@ -69,6 +86,12 @@ impl Default for Config {
             relay_port_min: 0,
             relay_port_max: 0,
             shared_secret: String::new(),
+            tcp: true,
+            tls_port: DEFAULT_TLS_PORT,
+            tls_cert: String::new(),
+            tls_key: String::new(),
+            domain: String::new(),
+            background: true,
             yourfile_mode: RelayMode::default(),
             yourfile_url: DEFAULT_APP_URL.to_owned(),
         }
@@ -91,6 +114,19 @@ pub struct RuntimeConfig {
     /// Inclusive relay port range, `None` = any port.
     pub relay_ports: Option<(u16, u16)>,
     pub shared_secret: Option<String>,
+    /// TURN over TCP on `port` as well.
+    pub tcp: bool,
+    pub tls: Option<TlsSettings>,
+    /// Host name for `turns:` URLs.
+    pub domain: Option<String>,
+}
+
+/// TURN over TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsSettings {
+    pub port: u16,
+    pub cert: PathBuf,
+    pub key: PathBuf,
 }
 
 /// A human-readable validation problem, tied to the field it concerns.
@@ -110,6 +146,8 @@ pub enum Field {
     Realm,
     RelayPorts,
     SharedSecret,
+    Tls,
+    Domain,
 }
 
 impl fmt::Display for ConfigError {
@@ -232,7 +270,41 @@ impl Config {
             ));
         }
 
+        if self.tls_enabled() {
+            if self.tls_cert.trim().is_empty() || self.tls_key.trim().is_empty() {
+                return Err(err(
+                    Field::Tls,
+                    "For TLS, set both the certificate file and the private key file (or neither).",
+                ));
+            }
+            if self.tls_port == 0 {
+                return Err(err(Field::Tls, "TLS port must be between 1 and 65535."));
+            }
+            if self.tcp && self.tls_port == self.port {
+                return Err(err(
+                    Field::Tls,
+                    format!(
+                        "TLS needs its own port: TCP port {} is already used for TURN over TCP.",
+                        self.port
+                    ),
+                ));
+            }
+        }
+
+        let domain = self.domain.trim();
+        if !domain.is_empty() && !valid_domain(domain) {
+            return Err(err(
+                Field::Domain,
+                format!("\"{domain}\" is not a valid domain name (e.g. turn.example.com)."),
+            ));
+        }
+
         Ok(())
+    }
+
+    /// TLS is on once a certificate or key file is set.
+    pub fn tls_enabled(&self) -> bool {
+        !self.tls_cert.trim().is_empty() || !self.tls_key.trim().is_empty()
     }
 
     /// Validates the settings and resolves automatic values (such as the relay
@@ -270,6 +342,12 @@ impl Config {
         };
 
         let secret = self.shared_secret.trim();
+        let tls = self.tls_enabled().then(|| TlsSettings {
+            port: self.tls_port,
+            cert: PathBuf::from(self.tls_cert.trim()),
+            key: PathBuf::from(self.tls_key.trim()),
+        });
+        let domain = self.domain.trim();
         Ok(RuntimeConfig {
             listen_ip,
             port: self.port,
@@ -280,6 +358,9 @@ impl Config {
             realm: self.realm.trim().to_owned(),
             relay_ports,
             shared_secret: (!secret.is_empty()).then(|| secret.to_owned()),
+            tcp: self.tcp,
+            tls,
+            domain: (!domain.is_empty()).then(|| domain.to_ascii_lowercase()),
         })
     }
 
@@ -294,6 +375,7 @@ impl Config {
             "# YourTURN settings. Edit while the server is stopped.\n\
              # Leave `public_ip` empty to auto-detect the LAN IP.\n\
              # Set relay_port_min/relay_port_max to 0 to let the OS pick relay ports.\n\
+             # TURN over TLS: set tls_cert and tls_key (PEM files) and domain.\n\
              # yourfile_mode: alongside | instead | always (yourfile.here setup links).\n\n{body}"
         )
     }
@@ -380,6 +462,19 @@ pub struct LoadOutcome {
 pub fn default_config_path() -> Option<PathBuf> {
     directories::ProjectDirs::from("dev", "iprodev", "YourTURN")
         .map(|dirs| dirs.config_dir().join("config.toml"))
+}
+
+/// A DNS host name such as `turn.example.com` (letters, digits, hyphens).
+fn valid_domain(domain: &str) -> bool {
+    domain.len() <= 253
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        && domain.parse::<IpAddr>().is_err()
 }
 
 /// Parses an IP address, tolerating whitespace and `[...]` around IPv6.
@@ -546,10 +641,64 @@ mod tests {
                 },
                 Field::SharedSecret,
             ),
+            (
+                Config {
+                    tls_cert: "cert.pem".into(),
+                    ..base.clone()
+                },
+                Field::Tls,
+            ),
+            (
+                Config {
+                    tls_cert: "cert.pem".into(),
+                    tls_key: "key.pem".into(),
+                    tls_port: DEFAULT_PORT,
+                    ..base.clone()
+                },
+                Field::Tls,
+            ),
+            (
+                Config {
+                    domain: "https://turn.example.com".into(),
+                    ..base.clone()
+                },
+                Field::Domain,
+            ),
+            (
+                Config {
+                    domain: "192.168.1.1".into(),
+                    ..base.clone()
+                },
+                Field::Domain,
+            ),
         ];
         for (cfg, field) in cases {
             assert_eq!(cfg.validate().unwrap_err().field, field, "{cfg:?}");
         }
+
+        // TLS on its own port, without TCP on the main one, and a domain.
+        let tls = Config {
+            tls_cert: " cert.pem ".into(),
+            tls_key: "key.pem".into(),
+            domain: "Turn.Example.com".into(),
+            ..base.clone()
+        };
+        let rc = tls
+            .resolve_with(|_| Some("10.0.0.2".parse().unwrap()))
+            .unwrap();
+        let settings = rc.tls.unwrap();
+        assert_eq!(
+            (settings.port, settings.cert),
+            (DEFAULT_TLS_PORT, "cert.pem".into())
+        );
+        assert_eq!(rc.domain.as_deref(), Some("turn.example.com"));
+        assert!(rc.tcp);
+        let same_port_no_tcp = Config {
+            tcp: false,
+            tls_port: DEFAULT_PORT,
+            ..tls
+        };
+        assert!(same_port_no_tcp.validate().is_ok());
     }
 
     #[test]

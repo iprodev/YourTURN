@@ -199,7 +199,7 @@ pub fn link_for(info: &ServerInfo, app_url: &str, mode: RelayMode) -> Result<Str
     }
     build_link(
         app_url,
-        &[info.turn_url()],
+        &info.turn_urls(),
         &info.username,
         &info.password,
         mode,
@@ -346,7 +346,27 @@ mod tests {
         let mut info = ServerInfo::preview(&rc);
         info.username = cfg.username;
         info.password = cfg.password;
+        // UDP only, like the test vector.
+        info.tcp = false;
         info
+    }
+
+    #[test]
+    fn links_carry_every_transport() {
+        let mut i = info("0.0.0.0", "office", "open-sesame");
+        i.tcp = true;
+        i.tls_port = Some(5349);
+        i.domain = Some("turn.example.com".into());
+        let link = link_for(&i, DEFAULT_APP_URL, RelayMode::Instead).unwrap();
+        let payload = decode_link(&link).unwrap();
+        assert_eq!(
+            payload.u,
+            [
+                "turn:192.168.1.10:3478?transport=udp",
+                "turn:192.168.1.10:3478?transport=tcp",
+                "turns:turn.example.com:5349?transport=tcp",
+            ]
+        );
     }
 
     #[test]

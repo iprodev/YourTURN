@@ -14,6 +14,9 @@ use tokio::net::UdpSocket;
 pub struct LocalAddress {
     pub interface: String,
     pub ip: IpAddr,
+    /// A VPN tunnel or another virtual interface (containers, virtual
+    /// machines). Other devices on the LAN usually can't reach it.
+    pub is_virtual: bool,
 }
 
 impl LocalAddress {
@@ -23,62 +26,155 @@ impl LocalAddress {
     }
 }
 
-/// Lists usable local addresses: IPv4 first, private/LAN first, no loopback,
-/// no IPv6 link-local addresses (those need a scope id and do not work in
-/// TURN URLs).
+/// Lists usable local addresses: IPv4 first, real network cards before VPNs
+/// and other virtual interfaces, private/LAN first; no loopback, no
+/// interfaces that are down, no IPv6 link-local addresses (those need a
+/// scope id and do not work in TURN URLs).
 pub fn local_addresses() -> Vec<LocalAddress> {
+    use if_addrs::IfOperStatus;
     let mut list: Vec<LocalAddress> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter(|i| !i.is_loopback() && !i.is_link_local())
+        .filter(|i| {
+            !matches!(
+                i.oper_status,
+                IfOperStatus::Down | IfOperStatus::NotPresent | IfOperStatus::LowerLayerDown
+            )
+        })
         .filter(|i| match i.ip() {
             IpAddr::V4(v4) => !v4.is_unspecified(),
             IpAddr::V6(v6) => !v6.is_unspecified() && !is_ipv6_link_local(&v6),
         })
         .map(|i| LocalAddress {
             ip: i.ip(),
+            is_virtual: i.is_p2p || is_virtual_interface(&i.name),
             interface: i.name,
         })
         .collect();
-    list.sort_by_key(|a| (a.ip.is_ipv6(), !a.is_private()));
+    list.sort_by_key(|a| (a.ip.is_ipv6(), a.is_virtual, !a.is_private()));
     list.dedup_by(|a, b| a.ip == b.ip);
     list
 }
 
-/// Detects the LAN address of this machine: the source address the OS would
-/// use for outgoing traffic. No packet is actually sent. Falls back to the
-/// first suitable interface address if there is no default route (offline).
-pub fn detect_local_ip(ipv6: bool) -> Option<IpAddr> {
+/// Whether an interface name looks like a VPN tunnel, a container network or
+/// a virtual machine adapter. Windows reports the adapter's display name.
+pub fn is_virtual_interface(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "tun",
+        "tap",
+        "wg",
+        "ppp",
+        "utun",
+        "ipsec",
+        "gpd",
+        "tailscale",
+        "zt",
+        "nordlynx",
+        "proton",
+        "mullvad",
+        "outline",
+        "nebula",
+        "wt",
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "vmnet",
+        "vboxnet",
+        "lxcbr",
+        "lxdbr",
+        "cni",
+        "flannel",
+        "cali",
+        "vxlan",
+        "kube",
+        "awdl",
+        "llw",
+        "anpi",
+        "gif",
+        "stf",
+    ];
+    const WORDS: &[&str] = &[
+        "vpn",
+        "wireguard",
+        "openvpn",
+        "tap-windows",
+        "wintun",
+        "tailscale",
+        "zerotier",
+        "vethernet",
+        "virtualbox",
+        "vmware",
+        "hyper-v",
+        "warp",
+        "hamachi",
+        "fortinet",
+        "anyconnect",
+        "globalprotect",
+        "pangp",
+        "tunnel",
+        "pseudo",
+    ];
+    let name = name.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| name.starts_with(p)) || WORDS.iter().any(|w| name.contains(w))
+}
+
+/// The source address the OS would use for traffic to the internet. No
+/// packet is actually sent.
+fn routed_address(ipv6: bool) -> Option<IpAddr> {
     let (bind, target) = if ipv6 {
         ("[::]:0", "[2001:4860:4860::8888]:53")
     } else {
         ("0.0.0.0:0", "8.8.8.8:53")
     };
-    let routed = StdUdpSocket::bind(bind)
+    StdUdpSocket::bind(bind)
         .and_then(|s| {
             s.connect(target)?;
             s.local_addr()
         })
         .ok()
         .map(|a| a.ip())
-        .filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+        .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+}
+
+/// Detects the address other devices on the local network can reach this
+/// machine at. Works offline too (then there is no default route).
+pub fn detect_local_ip(ipv6: bool) -> Option<IpAddr> {
+    let addrs = local_addresses();
+    let routed = routed_address(ipv6);
 
     // On a phone sharing its connection (hotspot, USB or Bluetooth
     // tethering), the default route usually goes over mobile data, whose
     // address the tethered devices can't reach. Prefer the tethering address.
     #[cfg(target_os = "android")]
     if !ipv6 {
-        if let Some(ip) = tethering_address(&local_addresses(), routed) {
+        if let Some(ip) = tethering_address(&addrs, routed) {
             return Some(ip);
         }
     }
 
-    routed.or_else(|| {
-        local_addresses()
-            .into_iter()
-            .find(|a| a.ip.is_ipv6() == ipv6)
-            .map(|a| a.ip)
-    })
+    lan_address(&addrs, routed, ipv6)
+}
+
+/// Picks the LAN address: the default route's address, unless it belongs to
+/// a VPN or another virtual interface (with a VPN on, everything is routed
+/// through the tunnel, whose address the LAN can't reach). Then a private
+/// address of a real network card is used instead.
+pub fn lan_address(addrs: &[LocalAddress], routed: Option<IpAddr>, ipv6: bool) -> Option<IpAddr> {
+    let routed_is_virtual =
+        routed.is_some_and(|ip| addrs.iter().any(|a| a.ip == ip && a.is_virtual));
+    if let Some(ip) = routed.filter(|_| !routed_is_virtual) {
+        return Some(ip);
+    }
+    let family: Vec<&LocalAddress> = addrs.iter().filter(|a| a.ip.is_ipv6() == ipv6).collect();
+    family
+        .iter()
+        .find(|a| !a.is_virtual && a.is_private())
+        .or_else(|| family.iter().find(|a| !a.is_virtual))
+        .map(|a| a.ip)
+        .or(routed)
+        .or_else(|| family.first().map(|a| a.ip))
 }
 
 /// The IPv4 address of a tethering interface (Wi-Fi hotspot, USB or
@@ -234,7 +330,78 @@ mod tests {
         LocalAddress {
             interface: interface.into(),
             ip: ip.parse().unwrap(),
+            is_virtual: is_virtual_interface(interface),
         }
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn recognizes_virtual_interfaces() {
+        for name in [
+            "tun0",
+            "utun4",
+            "wg0",
+            "ppp0",
+            "tailscale0",
+            "docker0",
+            "br-1a2b3c",
+            "vEthernet (WSL)",
+            "OpenVPN TAP-Windows6",
+            "WireGuard Tunnel",
+            "Cloudflare WARP",
+            "ProtonVPN",
+        ] {
+            assert!(is_virtual_interface(name), "{name}");
+        }
+        for name in [
+            "eth0",
+            "en0",
+            "wlan0",
+            "wlp3s0",
+            "enp0s31f6",
+            "Wi-Fi",
+            "Ethernet 2",
+            "br0",
+            "ap0",
+        ] {
+            assert!(!is_virtual_interface(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_vpn_does_not_hide_the_lan_address() {
+        let list = vec![
+            addr("wlan0", "192.168.1.23"),
+            addr("tun0", "10.8.0.2"),
+            addr("docker0", "172.17.0.1"),
+        ];
+        // Full-tunnel VPN: the default route goes through tun0.
+        assert_eq!(
+            lan_address(&list, Some(ip("10.8.0.2")), false),
+            Some(ip("192.168.1.23"))
+        );
+        // No VPN: the default route's address is used as it is.
+        assert_eq!(
+            lan_address(&list, Some(ip("192.168.1.23")), false),
+            Some(ip("192.168.1.23"))
+        );
+        // Offline: a real network card is preferred over virtual ones.
+        assert_eq!(lan_address(&list, None, false), Some(ip("192.168.1.23")));
+        // Only a VPN: better than nothing.
+        let only_vpn = vec![addr("tun0", "10.8.0.2")];
+        assert_eq!(
+            lan_address(&only_vpn, Some(ip("10.8.0.2")), false),
+            Some(ip("10.8.0.2"))
+        );
+        // A server whose default route is its public address keeps it.
+        let server = vec![addr("eth0", "203.0.113.7")];
+        assert_eq!(
+            lan_address(&server, Some(ip("203.0.113.7")), false),
+            Some(ip("203.0.113.7"))
+        );
     }
 
     #[test]

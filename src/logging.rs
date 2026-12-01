@@ -14,10 +14,23 @@ pub const MAX_LINES: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogLine {
+    /// Position in the log: the [`generation`] right after it was added.
+    pub seq: u64,
     /// Local time, `HH:MM:SS`.
     pub time: String,
     pub level: Level,
     pub message: String,
+}
+
+/// What changed in the log since an earlier [`generation`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogDelta {
+    pub generation: u64,
+    /// The earlier copy can't be extended (the log was cleared, or lines the
+    /// caller never saw were already dropped): `lines` holds the whole log.
+    pub reset: bool,
+    /// New lines, oldest first.
+    pub lines: Vec<LogLine>,
 }
 
 impl LogLine {
@@ -30,6 +43,8 @@ struct Buffer {
     lines: VecDeque<LogLine>,
     /// Incremented on every change so readers can cheaply detect updates.
     generation: u64,
+    /// Generation of the last [`clear`].
+    cleared_at: u64,
 }
 
 type Listener = Box<dyn Fn() + Send + Sync>;
@@ -48,6 +63,7 @@ fn logger() -> &'static Logger {
         buffer: Mutex::new(Buffer {
             lines: VecDeque::with_capacity(256),
             generation: 0,
+            cleared_at: 0,
         }),
         echo: AtomicBool::new(false),
         verbose: AtomicBool::new(false),
@@ -89,6 +105,35 @@ pub fn snapshot() -> (u64, Vec<LogLine>) {
     (buffer.generation, buffer.lines.iter().cloned().collect())
 }
 
+/// The lines added after generation `since`, so a reader can keep its copy
+/// up to date without copying the whole log every time.
+pub fn since(since: u64) -> LogDelta {
+    let buffer = lock(&logger().buffer);
+    let generation = buffer.generation;
+    if since == generation {
+        return LogDelta {
+            generation,
+            reset: false,
+            lines: Vec::new(),
+        };
+    }
+    let oldest = buffer.lines.front().map_or(generation, |l| l.seq);
+    // Lines between `since` and the oldest kept one were dropped unseen.
+    let missed = buffer.lines.len() == MAX_LINES && oldest > since + 1;
+    let reset = since > generation || buffer.cleared_at > since || missed;
+    let lines = buffer
+        .lines
+        .iter()
+        .filter(|l| reset || l.seq > since)
+        .cloned()
+        .collect();
+    LogDelta {
+        generation,
+        reset,
+        lines,
+    }
+}
+
 /// All buffered lines as plain text.
 pub fn text() -> String {
     let buffer = lock(&logger().buffer);
@@ -104,6 +149,7 @@ pub fn clear() {
     let mut buffer = lock(&logger().buffer);
     buffer.lines.clear();
     buffer.generation += 1;
+    buffer.cleared_at = buffer.generation;
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -173,12 +219,14 @@ impl Log for Logger {
             if buffer.lines.len() >= MAX_LINES {
                 buffer.lines.pop_front();
             }
+            buffer.generation += 1;
+            let seq = buffer.generation;
             buffer.lines.push_back(LogLine {
+                seq,
                 time: now.format("%H:%M:%S").to_string(),
                 level: record.level(),
                 message,
             });
-            buffer.generation += 1;
         }
 
         if let Some(listener) = lock(&self.listener).as_ref() {
@@ -212,5 +260,29 @@ mod tests {
         assert!(!text.iter().any(|t| t.contains("noisy library info")));
         assert!(!text.iter().any(|t| t.contains("windowing noise")));
         assert!(text.contains(&"[turn] library warning"));
+
+        // Only new lines (other tests may log at the same time), then a
+        // reset after clearing.
+        let before = super::generation();
+        log::info!("first new line");
+        log::info!("second new line");
+        let delta = since(before);
+        assert!(!delta.reset);
+        assert!(delta.lines.iter().all(|l| l.seq > before));
+        let new: Vec<_> = delta
+            .lines
+            .iter()
+            .map(|l| l.message.as_str())
+            .filter(|m| m.ends_with("new line"))
+            .collect();
+        assert_eq!(new, ["first new line", "second new line"]);
+        let unchanged = since(delta.generation);
+        assert!(unchanged.lines.iter().all(|l| l.seq > delta.generation));
+        clear();
+        log::info!("after clearing");
+        let delta = since(delta.generation);
+        assert!(delta.reset);
+        assert!(delta.lines.iter().any(|l| l.message == "after clearing"));
+        assert!(since(u64::MAX).reset);
     }
 }

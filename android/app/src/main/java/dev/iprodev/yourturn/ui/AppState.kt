@@ -30,7 +30,17 @@ import org.json.JSONObject
 
 data class Notice(val text: String, val error: Boolean = false)
 
-/** UI state and actions. Lives as long as the activity. */
+/** Most log lines kept, like the engine's own buffer. */
+private const val MAX_LOG_LINES = 2000
+
+/** Settings are saved this long after the last change, not on every key. */
+private const val SAVE_DELAY_MS = 400L
+
+/**
+ * UI state and actions. Lives in [dev.iprodev.yourturn.MainViewModel], so it
+ * survives rotation and theme changes. Calls into the engine and JSON parsing
+ * run off the main thread.
+ */
 class AppState(private val context: Context, private val scope: CoroutineScope) {
     var page by mutableStateOf(Page.Home)
     var status by mutableStateOf(StatusUi.Stopped)
@@ -68,27 +78,44 @@ class AppState(private val context: Context, private val scope: CoroutineScope) 
 
     private var logsGeneration = -1L
     private var noticeJob: Job? = null
+    private var saveJob: Job? = null
 
     init {
-        refreshNetwork()
-        validateAndSave(config)
-        refresh()
+        scope.launch {
+            loadNetwork()
+            refresh()
+        }
+    }
+
+    /** [refresh] from code that can't wait for it. */
+    fun refreshSoon() {
+        scope.launch { refresh() }
     }
 
     /** Called about once per second while the app is visible. */
-    fun refresh() {
-        status = StatusUi.fromJson(NativeBridge.status())
+    suspend fun refresh() {
+        val since = logsGeneration
+        val (newStatus, logDelta) = withContext(Dispatchers.Default) {
+            StatusUi.fromJson(NativeBridge.status()) to JSONObject(NativeBridge.logs(since))
+        }
+        status = newStatus
         backgroundAllowed = ignoringBatteryOptimizations()
         notificationsOn = notificationsAllowed()
+        applyLogs(logDelta)
         if (yourfileOpen) refreshYourfile()
-        val o = JSONObject(NativeBridge.logs(logsGeneration))
+    }
+
+    /** Appends new log lines, or replaces them all after a reset. */
+    private fun applyLogs(o: JSONObject) {
         logsGeneration = o.optLong("generation", logsGeneration)
-        o.optJSONArray("lines")?.let { arr ->
-            logs = List(arr.length()) { i ->
-                val l = arr.getJSONObject(i)
-                LogLineUi(l.optString("time"), l.optString("level"), l.optString("message"))
-            }
+        val arr = o.optJSONArray("lines") ?: return
+        val reset = o.optBoolean("reset")
+        if (arr.length() == 0 && !reset) return
+        val lines = List(arr.length()) { i ->
+            val l = arr.getJSONObject(i)
+            LogLineUi(l.optString("time"), l.optString("level"), l.optString("message"))
         }
+        logs = if (reset) lines else (logs + lines).takeLast(MAX_LOG_LINES)
     }
 
     val editable get() = status.state == ServerState.Stopped || status.state == ServerState.Failed
@@ -107,28 +134,52 @@ class AppState(private val context: Context, private val scope: CoroutineScope) 
                     return
                 }
                 if (!notificationsAllowed()) requestNotificationPermission()
-                TurnService.start(context)
                 status = status.copy(state = ServerState.Starting)
+                scope.launch {
+                    // The service starts with the saved settings.
+                    flushSave()
+                    TurnService.start(context)
+                }
             }
             else -> Unit
         }
     }
 
+    /** Shows the change at once; checks it right away and saves it shortly. */
     fun updateConfig(new: ConfigUi) {
         config = new
-        validateAndSave(new)
+        val result = JSONObject(NativeBridge.validate(new.toJson()))
+        configError = if (result.has("error")) {
+            FieldError(result.optString("field"), result.optString("error"))
+        } else {
+            null
+        }
+        saveJob?.cancel()
+        saveJob = scope.launch {
+            delay(SAVE_DELAY_MS)
+            saveNow()
+        }
     }
 
-    private fun validateAndSave(cfg: ConfigUi) {
-        val json = cfg.toJson()
-        val result = JSONObject(NativeBridge.saveConfig(json))
+    /** Saves a pending change right away. */
+    private suspend fun flushSave() {
+        saveJob?.cancel()
+        saveNow()
+    }
+
+    /** Saves the settings and updates the preview (off the main thread). */
+    private suspend fun saveNow() {
+        val json = config.toJson()
+        val (result, p) = withContext(Dispatchers.IO) {
+            val saved = JSONObject(NativeBridge.saveConfig(json))
+            saved to if (saved.has("error")) null else JSONObject(NativeBridge.preview(json))
+        }
         if (result.has("error")) {
             configError = FieldError(result.optString("field"), result.optString("error"))
             preview = null
         } else {
             configError = null
-            val p = JSONObject(NativeBridge.preview(json))
-            preview = if (p.has("error")) null else InfoUi.fromJson(p)
+            preview = if (p == null || p.has("error")) null else InfoUi.fromJson(p)
         }
     }
 
@@ -140,14 +191,18 @@ class AppState(private val context: Context, private val scope: CoroutineScope) 
     }
 
     fun refreshNetwork() {
-        val o = JSONObject(NativeBridge.network())
+        scope.launch { loadNetwork() }
+    }
+
+    private suspend fun loadNetwork() {
+        val o = withContext(Dispatchers.IO) { JSONObject(NativeBridge.network()) }
         lanIp = o.optString("lanIp").takeIf { it.isNotEmpty() && it != "null" }
         val arr = o.optJSONArray("addresses")
         addresses = if (arr == null) emptyList() else List(arr.length()) { i ->
             val a = arr.getJSONObject(i)
-            LocalAddress(a.optString("ip"), a.optString("interface"))
+            LocalAddress(a.optString("ip"), a.optString("interface"), a.optBoolean("virtual"))
         }
-        if (editable) validateAndSave(config)
+        if (editable) flushSave()
     }
 
     fun detectPublicIp() {
@@ -185,27 +240,34 @@ class AppState(private val context: Context, private val scope: CoroutineScope) 
 
     fun openYourfile() {
         yourfileOpen = true
-        refreshYourfile()
+        scope.launch { refreshYourfile() }
     }
 
     fun setYourfileMode(mode: RelayMode) {
         updateConfig(config.copy(yourfileMode = mode.value))
-        refreshYourfile()
+        scope.launch { refreshYourfile() }
     }
 
-    private fun refreshYourfile() {
-        val o = JSONObject(NativeBridge.yourfileLink(config.yourfileMode))
-        val link = o.optString("link").takeIf { it.isNotEmpty() }
-        yourfile = YourfileLink(
-            link = link,
-            address = o.optString("address"),
-            auto = o.optBoolean("auto"),
-            error = o.optString("error").takeIf { it.isNotEmpty() },
-            off = o.optBoolean("off"),
-        )
-        if (link != qrFor) {
-            qrFor = link
-            qrCode = link?.let { parseQr(NativeBridge.qr(it)) }
+    private suspend fun refreshYourfile() {
+        val mode = config.yourfileMode
+        val url = config.yourfileUrl
+        val known = qrFor
+        val (link, qr) = withContext(Dispatchers.Default) {
+            val o = JSONObject(NativeBridge.yourfileLink(mode, url))
+            val link = YourfileLink(
+                link = o.optString("link").takeIf { it.isNotEmpty() },
+                address = o.optString("address"),
+                auto = o.optBoolean("auto"),
+                error = o.optString("error").takeIf { it.isNotEmpty() },
+                off = o.optBoolean("off"),
+            )
+            // The QR code only changes with the link.
+            link to if (link.link == known) null else link.link?.let { parseQr(NativeBridge.qr(it)) }
+        }
+        yourfile = link
+        if (link.link != known) {
+            qrFor = link.link
+            qrCode = qr
         }
     }
 
@@ -230,7 +292,7 @@ class AppState(private val context: Context, private val scope: CoroutineScope) 
 
     fun clearLogs() {
         NativeBridge.clearLogs()
-        refresh()
+        scope.launch { refresh() }
     }
 
     fun changeStartOnBoot(value: Boolean) {

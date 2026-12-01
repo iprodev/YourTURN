@@ -146,7 +146,8 @@ private fun HomePage(state: AppState, requestNotifications: () -> Unit) {
             ServerState.Starting -> "Starting…" to "Opening the port"
             ServerState.Stopping -> "Stopping…" to "Closing sessions"
             ServerState.Failed -> "Could not start" to (status.error ?: "")
-            ServerState.Running -> "Server is running" to "${status.info?.address ?: ""} · UDP"
+            ServerState.Running ->
+                "Server is running" to "${status.info?.address ?: ""} · ${status.info?.transports ?: "UDP"}"
         }
         Text(title, color = p.text, fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
         Text(
@@ -178,6 +179,8 @@ private fun HomePage(state: AppState, requestNotifications: () -> Unit) {
                 )
             } else {
                 KvRow("TURN URL", info.turnUrl, { state.copy("TURN URL", info.turnUrl) })
+                info.tcpUrl?.let { url -> KvRow("TURN (TCP)", url, { state.copy("TURN TCP URL", url) }) }
+                info.turnsUrl?.let { url -> KvRow("TURN (TLS)", url, { state.copy("TURN TLS URL", url) }) }
                 KvRow("STUN URL", info.stunUrl, { state.copy("STUN URL", info.stunUrl) })
                 KvRow("Username", info.username, { state.copy("username", info.username) })
                 KvRow(
@@ -204,6 +207,10 @@ private fun HomePage(state: AppState, requestNotifications: () -> Unit) {
                     "Make sure UDP port ${info.port} and the relay ports are reachable."
                 }
                 Text(hint, color = p.muted, fontSize = 12.sp, lineHeight = 16.sp)
+                info.warning?.let {
+                    Spacer(Modifier.height(4.dp))
+                    Text(it, color = p.warning, fontSize = 12.sp, lineHeight = 16.sp)
+                }
             }
         }
         Spacer(Modifier.height(16.dp))
@@ -244,13 +251,26 @@ private fun SettingsPage(state: AppState) {
                 ChooseMenu(
                     enabled = enabled,
                     options = listOf("0.0.0.0" to "All IPv4 interfaces", "::" to "All IPv6 interfaces") +
-                        state.addresses.map { it.ip to it.iface },
+                        state.addresses.map { it.ip to it.label },
                 ) { state.updateConfig(c.copy(listenAddress = it)) }
             }
-            FieldLabel("Port (UDP)")
-            FieldBox(
-                c.port, { v -> state.updateConfig(c.copy(port = v.filter(Char::isDigit).take(5))) },
-                Modifier.width(120.dp), enabled = enabled, isError = bad("Port"), number = true,
+            FieldLabel("Port")
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FieldBox(
+                    c.port, { v -> state.updateConfig(c.copy(port = v.filter(Char::isDigit).take(5))) },
+                    Modifier.width(120.dp), enabled = enabled, isError = bad("Port"), number = true,
+                )
+                Checkbox(
+                    checked = c.tcp,
+                    enabled = enabled,
+                    onCheckedChange = { on -> state.updateConfig(c.copy(tcp = on)) },
+                    colors = CheckboxDefaults.colors(checkedColor = p.accent),
+                )
+                Text("Also over TCP", color = p.text, fontSize = 14.sp)
+            }
+            Text(
+                "TCP helps on networks that block UDP.",
+                color = p.muted, fontSize = 12.sp, lineHeight = 16.sp,
             )
             FieldLabel("Public IP")
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -260,7 +280,7 @@ private fun SettingsPage(state: AppState) {
                 )
                 ChooseMenu(
                     enabled = enabled,
-                    options = listOf("" to "Auto-detect (LAN IP)") + state.addresses.map { it.ip to it.iface },
+                    options = listOf("" to "Auto-detect (LAN IP)") + state.addresses.map { it.ip to it.label },
                 ) { state.updateConfig(c.copy(publicIp = it)) }
                 if (state.detectingPublicIp) {
                     CircularProgressIndicator(Modifier.size(22.dp), color = p.accent, strokeWidth = 2.dp)

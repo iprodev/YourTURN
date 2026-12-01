@@ -32,7 +32,11 @@ object NativeBridge {
     /** `{"state": "stopped|starting|running|stopping|failed", "info": …, "stats": …}` */
     external fun status(): String
 
-    /** Log lines if they changed since [generation]. */
+    /**
+     * Log lines added since [generation] (-1 the first time):
+     * `{"generation", "reset", "lines"}`. With `reset` the lines replace the
+     * copy so far, otherwise they are appended to it.
+     */
     external fun logs(generation: Long): String
 
     external fun logsText(): String
@@ -42,7 +46,7 @@ object NativeBridge {
     /** Slow (network): `{"ip": …}` or `{"error": …}`. Call off the main thread. */
     external fun detectPublicIp(): String
 
-    /** `{"lanIp": …, "addresses": [{"ip", "interface"}]}` */
+    /** `{"lanIp": …, "addresses": [{"ip", "interface", "virtual"}]}` */
     external fun network(): String
 
     external fun generatePassword(): String
@@ -51,11 +55,12 @@ object NativeBridge {
     external fun defaults(): String
 
     /**
-     * yourfile.here setup link for the running server and [mode]
-     * (alongside|instead|always): `{"link", "address", "auto", "mode"}` or
-     * `{"error", "off"}`. The link contains the password.
+     * yourfile.here setup link for the running server, [mode]
+     * (alongside|instead|always) and the app address [appUrl]:
+     * `{"link", "address", "auto", "mode"}` or `{"error", "off"}`.
+     * The link contains the password.
      */
-    external fun yourfileLink(mode: String): String
+    external fun yourfileLink(mode: String, appUrl: String): String
 
     /** QR modules of [text]: `{"size": n, "modules": "0110…"}`, 1 = dark. */
     external fun qr(text: String): String

@@ -19,6 +19,7 @@ pub mod info;
 pub mod logging;
 pub mod net;
 pub mod server;
+pub mod stream;
 pub mod yourfile;
 
 pub use config::{Config, RuntimeConfig};

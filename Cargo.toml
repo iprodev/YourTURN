@@ -1,6 +1,6 @@
 [package]
 name = "yourturn"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Hemin Chawroka Yekshava"]
@@ -22,7 +22,7 @@ members = ["android/native"]
 default = ["gui"]
 # The desktop GUI. Disable it (`--no-default-features`) for a headless, CLI-only build
 # that has no windowing/graphics dependencies at all.
-gui = ["dep:eframe"]
+gui = ["dep:eframe", "dep:tray-icon"]
 
 [dependencies]
 # TURN/STUN protocol implementation (pure Rust, part of the webrtc-rs project).
@@ -31,6 +31,8 @@ stun = "0.17"
 webrtc-util = { version = "0.17", default-features = false, features = ["conn", "vnet"] }
 # Needed to wrap the relay sockets, which count each session's traffic.
 async-trait = "0.1"
+# TURN over TLS (`turns:`), with the ring crypto provider (no C toolchain needed).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 
 tokio = { version = "1.40", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -57,8 +59,16 @@ eframe = { version = "0.37", optional = true, default-features = false, features
     "wayland",
 ] }
 
+# Tray / menu bar icon. On Linux it talks to the desktop over D-Bus (KSNI),
+# so no GTK or libappindicator is needed.
+tray-icon = { version = "0.27", optional = true, default-features = false, features = ["ksni"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[dev-dependencies]
+# Self-signed certificates for the TURN-over-TLS tests.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [build-dependencies]
 # Only used when the target is Windows (icon + version info), see build.rs.

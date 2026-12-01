@@ -8,28 +8,27 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
-import dev.iprodev.yourturn.ui.AppState
 import dev.iprodev.yourturn.ui.YourTurnScreen
 import dev.iprodev.yourturn.ui.YourTurnTheme
 import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
+    private val model: MainViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val state = model.state
         setContent {
             YourTurnTheme {
-                val scope = rememberCoroutineScope()
-                val state = remember { AppState(applicationContext, scope) }
                 val notificationPermission = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestPermission(),
-                ) { state.refresh() }
+                ) { state.refreshSoon() }
 
                 // Refresh status and logs once per second while visible.
                 val lifecycleOwner = LocalLifecycleOwner.current

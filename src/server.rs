@@ -9,22 +9,21 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _};
 use async_trait::async_trait;
-use tokio::net::UdpSocket;
+use rand::Rng as _;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use turn::allocation::five_tuple::FiveTuple;
 use turn::allocation::AllocationInfo;
-use turn::relay::relay_range::RelayAddressGeneratorRanges;
-use turn::relay::relay_static::RelayAddressGeneratorStatic;
 use turn::relay::RelayAddressGenerator;
 use turn::server::config::{ConnConfig, ServerConfig};
 use turn::server::Server;
-use webrtc_util::vnet::net::Net;
 use webrtc_util::Conn;
 
 use crate::auth::Authenticator;
 use crate::config::RuntimeConfig;
 use crate::info::ServerInfo;
+use crate::stream::{self, StreamConn};
 
 /// How often allocation statistics are refreshed.
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
@@ -92,6 +91,8 @@ impl RelayTraffic {
 pub struct TurnServer {
     server: Arc<Server>,
     socket: Weak<UdpSocket>,
+    /// TCP and TLS listeners.
+    streams: Vec<Arc<StreamConn>>,
     info: Arc<ServerInfo>,
     stats: SharedStats,
     started: Instant,
@@ -100,45 +101,51 @@ pub struct TurnServer {
 }
 
 impl TurnServer {
-    /// Binds the UDP port and starts serving STUN and TURN requests.
+    /// Binds the UDP port (and the TCP/TLS ports, if on) and starts serving
+    /// STUN and TURN requests.
     pub async fn start(cfg: &RuntimeConfig) -> anyhow::Result<Self> {
         let bind_addr = SocketAddr::new(cfg.listen_ip, cfg.port);
         let socket = UdpSocket::bind(bind_addr)
             .await
-            .map_err(|e| bind_error(e, bind_addr))?;
+            .map_err(|e| bind_error(e, bind_addr, "UDP"))?;
         let local_addr = socket.local_addr()?;
         let socket = Arc::new(socket);
         let socket_ref = Arc::downgrade(&socket);
 
-        // Relay sockets bind to the same address the server listens on; the
-        // address clients see is `relay_ip`.
-        let relay_bind = match cfg.listen_ip {
-            IpAddr::V4(ip) => ip.to_string(),
-            IpAddr::V6(ip) => format!("[{ip}]"),
-        };
-        let net = Arc::new(Net::new(None));
-        let relay_addr_generator: Box<dyn RelayAddressGenerator + Send + Sync> =
-            match cfg.relay_ports {
-                Some((min_port, max_port)) => Box::new(RelayAddressGeneratorRanges {
-                    relay_address: cfg.relay_ip,
-                    min_port,
-                    max_port,
-                    max_retries: (max_port - min_port).saturating_add(1).min(100),
-                    address: relay_bind,
-                    net,
-                }),
-                None => Box::new(RelayAddressGeneratorStatic {
-                    relay_address: cfg.relay_ip,
-                    address: relay_bind,
-                    net,
-                }),
-            };
-
         let stats: SharedStats = Arc::default();
-        let relay_addr_generator = Box::new(CountingRelays {
-            inner: relay_addr_generator,
-            stats: Arc::clone(&stats),
-        });
+        let relays = || -> Box<dyn RelayAddressGenerator + Send + Sync> {
+            Box::new(CountingRelays {
+                inner: PortRelays::new(cfg),
+                stats: Arc::clone(&stats),
+            })
+        };
+        let mut conn_configs = vec![ConnConfig {
+            conn: socket,
+            relay_addr_generator: relays(),
+        }];
+
+        // TURN over TCP on the same port, and over TLS on its own port.
+        let mut streams = Vec::new();
+        let mut listeners = Vec::new();
+        if cfg.tcp {
+            listeners.push((local_addr, None));
+        }
+        if let Some(tls) = &cfg.tls {
+            let acceptor = stream::load_tls(&tls.cert, &tls.key)?;
+            listeners.push((SocketAddr::new(cfg.listen_ip, tls.port), Some(acceptor)));
+        }
+        for (addr, tls) in listeners {
+            let protocol = if tls.is_some() { "TLS" } else { "TCP" };
+            let listener = TcpListener::bind(addr)
+                .await
+                .map_err(|e| bind_error(e, addr, protocol))?;
+            let conn = Arc::new(StreamConn::new(listener, tls)?);
+            conn_configs.push(ConnConfig {
+                conn: Arc::clone(&conn) as Arc<dyn Conn + Send + Sync>,
+                relay_addr_generator: relays(),
+            });
+            streams.push(conn);
+        }
 
         let auth = Authenticator::new(
             [(cfg.username.clone(), cfg.password.clone())],
@@ -147,10 +154,7 @@ impl TurnServer {
 
         let (close_tx, close_rx) = mpsc::channel(64);
         let server = Server::new(ServerConfig {
-            conn_configs: vec![ConnConfig {
-                conn: socket,
-                relay_addr_generator,
-            }],
+            conn_configs,
             realm: cfg.realm.clone(),
             auth_handler: Arc::new(auth),
             channel_bind_timeout: Duration::ZERO,
@@ -164,8 +168,15 @@ impl TurnServer {
         let close_listener = tokio::spawn(listen_for_closed(close_rx, Arc::clone(&stats)));
 
         let info = Arc::new(ServerInfo::new(cfg, local_addr));
+        let mut transports = String::from("UDP");
+        if cfg.tcp {
+            transports.push_str(" and TCP");
+        }
+        if let Some(tls) = &cfg.tls {
+            transports.push_str(&format!(", TLS on port {}", tls.port));
+        }
         log::info!(
-            "TURN server listening on {local_addr} (UDP), relay address {}{}",
+            "TURN server listening on {local_addr} ({transports}), relay address {}{}",
             cfg.relay_ip,
             if cfg.relay_ip_auto {
                 " (auto-detected)"
@@ -177,6 +188,7 @@ impl TurnServer {
         Ok(Self {
             server,
             socket: socket_ref,
+            streams,
             info,
             stats,
             started: Instant::now(),
@@ -214,6 +226,7 @@ impl TurnServer {
         let Self {
             server,
             socket,
+            streams,
             stats,
             started,
             monitor,
@@ -230,6 +243,10 @@ impl TurnServer {
             .await
             .context("error while closing the TURN server")?;
         drop(server);
+        // Closes the TCP/TLS listeners and waits until their ports are free.
+        for conn in streams {
+            conn.shutdown().await;
+        }
 
         // All allocation managers are gone now, so the notification channel
         // closes and the listener finishes on its own.
@@ -354,9 +371,82 @@ async fn listen_for_closed(mut rx: mpsc::Receiver<AllocationInfo>, stats: Shared
     }
 }
 
+/// Opens relay sockets on the listen address, within the relay port range.
+///
+/// The library's range generator tries a handful of random ports and gives
+/// up, so a small, nearly full range failed although ports were free. This
+/// one starts at a random port and then tries every port in the range.
+struct PortRelays {
+    /// Relay sockets bind to the address the server listens on.
+    bind_ip: IpAddr,
+    /// The address clients see.
+    relay_ip: IpAddr,
+    ports: Option<(u16, u16)>,
+}
+
+impl PortRelays {
+    fn new(cfg: &RuntimeConfig) -> Self {
+        Self {
+            bind_ip: cfg.listen_ip,
+            relay_ip: cfg.relay_ip,
+            ports: cfg.relay_ports,
+        }
+    }
+
+    async fn bind(&self, port: u16) -> std::io::Result<UdpSocket> {
+        UdpSocket::bind(SocketAddr::new(self.bind_ip, port)).await
+    }
+
+    /// Binds a free port of `min..=max`, starting at a random one.
+    async fn bind_in_range(&self, min: u16, max: u16) -> Result<UdpSocket, turn::Error> {
+        let count = u32::from(max - min) + 1;
+        let start = rand::rng().random_range(0..count);
+        for i in 0..count {
+            let port = min + ((start + i) % count) as u16;
+            if let Ok(socket) = self.bind(port).await {
+                return Ok(socket);
+            }
+        }
+        Err(turn::Error::ErrMaxRetriesExceeded)
+    }
+}
+
+#[async_trait]
+impl RelayAddressGenerator for PortRelays {
+    fn validate(&self) -> Result<(), turn::Error> {
+        Ok(())
+    }
+
+    fn supports_family(&self, use_ipv4: bool) -> bool {
+        self.relay_ip.is_ipv4() == use_ipv4
+    }
+
+    async fn allocate_conn(
+        &self,
+        use_ipv4: bool,
+        requested_port: u16,
+    ) -> Result<(Arc<dyn Conn + Send + Sync>, SocketAddr), turn::Error> {
+        if !self.supports_family(use_ipv4) {
+            return Err(turn::Error::ErrInvalidRequestedFamilyValue);
+        }
+        let socket = match (self.ports, requested_port) {
+            (Some((min, max)), port) if port != 0 && !(min..=max).contains(&port) => {
+                return Err(turn::Error::Other(
+                    "requested relay port is outside the configured range".into(),
+                ))
+            }
+            (_, port) if port != 0 => self.bind(port).await?,
+            (Some((min, max)), _) => self.bind_in_range(min, max).await?,
+            (None, _) => self.bind(0).await?,
+        };
+        let relay_addr = SocketAddr::new(self.relay_ip, socket.local_addr()?.port());
+        Ok((Arc::new(socket), relay_addr))
+    }
+}
+
 /// Wraps the relay address generator so every relay socket counts its traffic.
 struct CountingRelays {
-    inner: Box<dyn RelayAddressGenerator + Send + Sync>,
+    inner: PortRelays,
     stats: SharedStats,
 }
 
@@ -463,11 +553,11 @@ impl Conn for CountingConn {
     }
 }
 
-fn bind_error(e: std::io::Error, addr: SocketAddr) -> anyhow::Error {
+fn bind_error(e: std::io::Error, addr: SocketAddr, protocol: &str) -> anyhow::Error {
     use std::io::ErrorKind;
     let message = match e.kind() {
         ErrorKind::AddrInUse => format!(
-            "UDP port {} is already in use by another program (maybe another TURN server?). Choose a different port.",
+            "{protocol} port {} is already in use by another program (maybe another TURN server?). Choose a different port.",
             addr.port()
         ),
         ErrorKind::AddrNotAvailable => format!(
@@ -477,7 +567,7 @@ fn bind_error(e: std::io::Error, addr: SocketAddr) -> anyhow::Error {
         ErrorKind::PermissionDenied => format!(
             "Permission denied while opening {addr}. Ports below 1024 need administrator/root rights."
         ),
-        _ => format!("Could not open UDP {addr}: {e}"),
+        _ => format!("Could not open {protocol} {addr}: {e}"),
     };
     anyhow!(message)
 }

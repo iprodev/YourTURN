@@ -6,9 +6,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.ConnectivityManager
-import android.net.LinkProperties
-import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -29,9 +26,9 @@ import org.json.JSONObject
 /**
  * Foreground service that keeps the TURN server running while the app is in
  * the background or the screen is off. The server itself runs inside the
- * Rust engine; this service keeps the process alive, holds CPU/Wi-Fi locks,
- * shows the ongoing notification and restarts the server when the device's
- * network address changes.
+ * Rust engine, which also follows network changes (Wi-Fi, hotspot) and
+ * restarts itself with the new address; this service keeps the process
+ * alive, holds CPU/Wi-Fi locks and shows the ongoing notification.
  */
 class TurnService : Service() {
 
@@ -54,11 +51,8 @@ class TurnService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var monitor: Job? = null
-    private var restartJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var lastRelayIp: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -80,7 +74,6 @@ class TurnService : Service() {
         showForeground(notification(getString(R.string.notification_starting), null))
         Prefs.setWanted(this, true)
         acquireLocks()
-        registerNetworkCallback()
         monitor?.cancel()
         monitor = scope.launch {
             val error = NativeBridge.start()
@@ -92,10 +85,13 @@ class TurnService : Service() {
         }
     }
 
-    /** Updates the notification and reacts to the server stopping or failing. */
+    /**
+     * Updates the notification and reacts to the server stopping or failing.
+     * A restart after a network change goes from running to starting and back,
+     * never through stopped.
+     */
     private suspend fun watchStatus() {
         var seenRunning = false
-        var tick = 0
         while (scope.isActive) {
             val status = JSONObject(NativeBridge.status())
             when (status.optString("state")) {
@@ -103,10 +99,6 @@ class TurnService : Service() {
                     seenRunning = true
                     val info = status.getJSONObject("info")
                     val stats = status.getJSONObject("stats")
-                    lastRelayIp = info.optString("relayIp")
-                    // Turning the hotspot on or off doesn't change the default
-                    // network, so also look at the address every 10 seconds.
-                    if (++tick % 5 == 0 && restartJob?.isActive != true) scheduleRestartIfAddressChanged()
                     val sessions = stats.optInt("sessions")
                     val text = "${info.optString("address")} · $sessions session" +
                         (if (sessions == 1) "" else "s") + " · ${stats.optString("traffic")}"
@@ -116,7 +108,7 @@ class TurnService : Service() {
                     fail(status.optString("error"))
                     return
                 }
-                "stopped" -> if (seenRunning && restartJob?.isActive != true) {
+                "stopped" -> if (seenRunning) {
                     // Stopped from elsewhere: nothing left to keep alive.
                     finish()
                     return
@@ -145,7 +137,6 @@ class TurnService : Service() {
     private fun shutdown() {
         Prefs.setWanted(this, false)
         monitor?.cancel()
-        restartJob?.cancel()
         scope.launch {
             NativeBridge.stop()
             waitForState("stopped", 6000)
@@ -165,42 +156,6 @@ class TurnService : Service() {
             val current = JSONObject(NativeBridge.status()).optString("state")
             if (current == state || (state == "stopped" && current == "failed")) return
             delay(100)
-        }
-    }
-
-    // ------------------------------------------------------------ network
-
-    /** Restart when the LAN address changes so clients get the new address. */
-    private fun registerNetworkCallback() {
-        if (networkCallback != null) return
-        val cm = getSystemService(ConnectivityManager::class.java)
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                scheduleRestartIfAddressChanged()
-            }
-
-            override fun onLost(network: Network) {
-                scheduleRestartIfAddressChanged()
-            }
-        }
-        runCatching { cm.registerDefaultNetworkCallback(callback) }
-            .onSuccess { networkCallback = callback }
-    }
-
-    private fun scheduleRestartIfAddressChanged() {
-        restartJob?.cancel()
-        restartJob = scope.launch {
-            delay(3000) // let the network settle
-            val status = JSONObject(NativeBridge.status())
-            if (status.optString("state") != "running") return@launch
-            // Only an auto-detected address follows the network.
-            if (status.optJSONObject("info")?.optBoolean("relayIpAuto") != true) return@launch
-            val lanIp = JSONObject(NativeBridge.network()).optString("lanIp", "")
-            if (lanIp.isEmpty() || lanIp == "null" || lanIp == lastRelayIp) return@launch
-            NativeBridge.stop()
-            waitForState("stopped", 6000)
-            val error = NativeBridge.start()
-            if (error.isNotEmpty()) fail(error)
         }
     }
 
@@ -226,10 +181,6 @@ class TurnService : Service() {
     }
 
     private fun releaseResources() {
-        networkCallback?.let {
-            runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
-        }
-        networkCallback = null
         wakeLock?.takeIf { it.isHeld }?.release()
         wakeLock = null
         wifiLock?.takeIf { it.isHeld }?.release()
@@ -237,7 +188,6 @@ class TurnService : Service() {
     }
 
     override fun onDestroy() {
-        restartJob?.cancel()
         monitor?.cancel()
         scope.cancel()
         releaseResources()

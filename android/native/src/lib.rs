@@ -85,6 +85,11 @@ fn info_json(info: &ServerInfo) -> Value {
         "js": info.js_snippet(),
         "summary": info.summary(),
         "lanOnly": net::is_private(&info.relay_ip) || info.relay_ip.is_loopback(),
+        "turnUrls": info.turn_urls(),
+        "tcpUrl": info.turn_tcp_url(),
+        "turnsUrl": info.turns_url(),
+        "transports": info.transports(),
+        "warning": info.port_forwarding_hint(&net::local_addresses()),
     })
 }
 
@@ -261,9 +266,10 @@ pub extern "system" fn Java_dev_iprodev_yourturn_NativeBridge_status(
     ret(&mut env, out)
 }
 
-/// Log lines if they changed since `generation`:
-/// `{"generation": n, "lines": [{"time","level","message"}]}` or
-/// `{"generation": n}` when nothing changed.
+/// Log lines added since `generation` (pass -1 the first time):
+/// `{"generation": n, "reset": bool, "lines": [{"time","level","message"}]}`.
+/// With `reset` the lines replace the caller's copy, otherwise they are
+/// appended to it.
 #[no_mangle]
 pub extern "system" fn Java_dev_iprodev_yourturn_NativeBridge_logs(
     mut env: JNIEnv,
@@ -271,16 +277,14 @@ pub extern "system" fn Java_dev_iprodev_yourturn_NativeBridge_logs(
     since: jlong,
 ) -> jstring {
     let out = guard(|| {
-        let current = logging::generation();
-        if current as i64 == since {
-            return json!({ "generation": current }).to_string();
-        }
-        let (generation, lines) = logging::snapshot();
-        let lines: Vec<Value> = lines
+        let since = u64::try_from(since).unwrap_or(u64::MAX);
+        let delta = logging::since(since);
+        let lines: Vec<Value> = delta
+            .lines
             .iter()
             .map(|l| json!({ "time": l.time, "level": l.level.as_str(), "message": l.message }))
             .collect();
-        json!({ "generation": generation, "lines": lines }).to_string()
+        json!({ "generation": delta.generation, "reset": delta.reset, "lines": lines }).to_string()
     });
     ret(&mut env, out)
 }
@@ -341,7 +345,7 @@ pub extern "system" fn Java_dev_iprodev_yourturn_NativeBridge_network(
     let out = guard(|| {
         let addresses: Vec<Value> = net::local_addresses()
             .into_iter()
-            .map(|a| json!({ "ip": a.ip.to_string(), "interface": a.interface }))
+            .map(|a| json!({ "ip": a.ip.to_string(), "interface": a.interface, "virtual": a.is_virtual }))
             .collect();
         json!({
             "lanIp": net::detect_local_ip(false).map(|ip| ip.to_string()),
@@ -373,14 +377,17 @@ pub extern "system" fn Java_dev_iprodev_yourturn_NativeBridge_defaults(
 
 /// yourfile.here setup link for the running server:
 /// `{"link", "address", "auto", "mode"}`, or `{"error", "off"}`.
+/// `mode` and `appUrl` come from the app's current settings.
 /// The link contains the password and is never logged.
 #[no_mangle]
 pub extern "system" fn Java_dev_iprodev_yourturn_NativeBridge_yourfileLink(
     mut env: JNIEnv,
     _this: JClass,
     mode: JString,
+    app_url: JString,
 ) -> jstring {
     let mode = read(&mut env, &mode);
+    let app_url = read(&mut env, &app_url);
     let out = guard(|| {
         let b = match bridge() {
             Ok(b) => b,
@@ -389,9 +396,13 @@ pub extern "system" fn Java_dev_iprodev_yourturn_NativeBridge_yourfileLink(
         let Status::Running { info, .. } = b.controller.status() else {
             return json!({ "error": "Turn the server on first.", "off": true }).to_string();
         };
-        let config = load_config(b);
-        let mode = RelayMode::parse(&mode).unwrap_or(config.yourfile_mode);
-        match yourfile::link_for(&info, &config.yourfile_url, mode) {
+        let mode = RelayMode::parse(&mode).unwrap_or_default();
+        let app_url = if app_url.trim().is_empty() {
+            yourfile::DEFAULT_APP_URL.to_owned()
+        } else {
+            app_url
+        };
+        match yourfile::link_for(&info, &app_url, mode) {
             Ok(link) => json!({
                 "link": link,
                 "address": info.address(),

@@ -230,5 +230,9 @@ fn home(app: &mut App, ui: &mut Ui, status: &Status) {
                 .font(regular(12.0))
                 .color(p.muted),
         );
+        if let Some(hint) = info.port_forwarding_hint(&app.addresses) {
+            ui.add_space(4.0);
+            ui.label(RichText::new(hint).font(regular(12.0)).color(p.warning));
+        }
     });
 }

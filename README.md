@@ -28,9 +28,11 @@
 ## Features
 
 - **One button.** Press **Turn ON** and the server is online with sensible defaults; press **Turn OFF** and the port is released immediately. Toggle as often as you like — the UI never freezes.
-- **Automatic network setup.** Detects your LAN IP, listens on all interfaces, generates a strong password on first run and remembers it.
+- **Automatic network setup.** Detects your LAN IP (also with a VPN on), listens on all interfaces, generates a strong password on first run and remembers it. When the network changes (another Wi-Fi, a new DHCP address, the phone's hotspot) the server moves to the new address by itself.
+- **UDP, TCP and TLS.** TURN over UDP, plus TCP on the same port for networks that block UDP, and optional TURN over TLS (`turns:`) with your own certificate for networks that only let HTTPS through.
 - **Copy & paste ready.** TURN/STUN URLs, username, password, a ready `iceServers` JSON array and a JavaScript `RTCPeerConnection` snippet — each one click away.
-- **Live status.** Uptime, active relay sessions, relayed traffic and a log of every session.
+- **Live status.** Uptime, active relay sessions, traffic in both directions and a log of every session.
+- **Runs in the background.** Closing the window keeps the server running; a tray icon (menu bar on macOS) opens the app, turns the server on or off, or quits.
 - **Full CLI** for servers, scripts and containers (`yourturn start`), with environment-variable support.
 - **Time-limited credentials** (TURN REST API, compatible with coturn's `use-auth-secret`) alongside a static user.
 - **Public IP detection** via STUN for servers behind NAT or in the cloud, and an optional **relay port range** for firewalls.
@@ -64,19 +66,28 @@ Each release also has a `SHA256SUMS.txt` file.
 2. Copy the connection details (or the whole `iceServers` JSON) into your WebRTC app.
 3. Watch uptime, sessions and traffic; the **Logs** tab shows every relay session. Press the button again to turn the server off.
 
-The **Settings** tab (listen address, port, public IP, username/password, realm, relay port range, shared secret) can be edited while the server is off and is saved automatically. The app follows the system's light/dark theme.
+The **Settings** tab (listen address, port, TCP, public IP, relay port range, username/password, realm, shared secret, TURN over TLS) can be edited while the server is off and is saved automatically. The app follows the system's light/dark theme.
+
+**Closing the window** while the server is on keeps it running:
+
+- On **Windows** and **macOS** the window goes to the tray (menu bar). Click the tray icon to open it again; its menu also has *Turn on/off* and *Quit YourTURN*.
+- On **Linux** the window is minimized, because not every desktop shows tray icons. Where it does (KDE, most others; GNOME with the AppIndicator extension), the same tray menu is there.
+- Starting YourTURN again brings up the running window instead of opening a second one.
+- Turn this off in *Settings → This app* to have the close button quit as before. With the server off, closing always quits.
 
 ## Android
 
 The Android app runs the same Rust engine as the desktop version.
 
 - **Runs in the background.** While the server is on, a foreground service keeps it running with the screen off or the app closed, and shows a notification with the address, sessions and traffic. **Turn off** is right in the notification.
-- **Keeps working on the move.** When the phone's network address changes (for example after Wi-Fi reconnects), the server restarts on the new address automatically, unless you set a fixed Public IP.
+- **Keeps working on the move.** When the phone's network address changes (for example after Wi-Fi reconnects, or the hotspot is turned on), the server restarts on the new address automatically, unless you set a fixed Public IP.
 - **Optional:** *Start after reboot* turns the server back on after a restart if you left it on. *Allow background use* asks Android to exempt YourTURN from battery optimization so it is never paused.
 - Requires Android 8.0 or newer. Allow notifications when asked so you can see the server status.
 - Other devices usually reach the phone over **Wi-Fi**. Mobile data networks almost always block incoming connections.
 
 - **Hotspot:** when the phone shares its connection (Wi-Fi hotspot, USB or Bluetooth tethering), the server announces the hotspot address, so devices that joined the hotspot can reach it.
+- **VPN:** with a VPN app on, the server still announces the Wi-Fi address, not the VPN's.
+- **TCP:** *Also over TCP* (on by default) serves clients whose network blocks UDP. TURN over TLS is a desktop/server feature.
 
 Install: download `yourturn-<version>-android-universal.apk` on the phone (or the smaller APK for its architecture), open it and allow installing from your browser/file manager when Android asks.
 
@@ -99,13 +110,18 @@ Server options (for `start` and `info`) override the saved settings for that run
 | Option | Environment variable | Meaning |
 |---|---|---|
 | `-l, --listen <IP>` | `YOURTURN_LISTEN` | Address to listen on (`0.0.0.0` = all IPv4, `::` = all IPv6) |
-| `-p, --port <PORT>` | `YOURTURN_PORT` | UDP port (default `3478`) |
+| `-p, --port <PORT>` | `YOURTURN_PORT` | UDP (and TCP) port (default `3478`) |
+| `--tcp <on\|off>` | `YOURTURN_TCP` | TURN over TCP on the same port (default `on`) |
 | `--public-ip <IP\|auto\|public>` | `YOURTURN_PUBLIC_IP` | Address announced to clients; `public` detects it via STUN |
 | `-u, --username <NAME>` | `YOURTURN_USERNAME` | TURN username |
 | `-P, --password <PASS>` | `YOURTURN_PASSWORD` | TURN password |
 | `--realm <REALM>` | `YOURTURN_REALM` | Authentication realm |
 | `--relay-ports <MIN-MAX\|any>` | `YOURTURN_RELAY_PORTS` | UDP port range for relayed traffic |
 | `--secret <SECRET\|none>` | `YOURTURN_SECRET` | Shared secret for time-limited credentials |
+| `--tls-cert <FILE\|none>` | `YOURTURN_TLS_CERT` | Certificate chain (PEM); turns on TURN over TLS |
+| `--tls-key <FILE>` | `YOURTURN_TLS_KEY` | Private key (PEM) for TLS |
+| `--tls-port <PORT>` | `YOURTURN_TLS_PORT` | TCP port for TLS (default `5349`) |
+| `--domain <NAME\|none>` | `YOURTURN_DOMAIN` | Host name in `turns:` URLs; must match the certificate |
 | `--save` | | Store the options in the settings file (`start` only) |
 | `-v, --verbose` | | Detailed protocol logs (`start` only) |
 | `--config <FILE>` | `YOURTURN_CONFIG` | Use another settings file |
@@ -119,7 +135,10 @@ yourturn start --public-ip public --relay-ports 49160-49200
 YOURTURN_PASSWORD=s3cret yourturn start          # e.g. in Docker / systemd
 yourturn info --format json                      # just the iceServers array
 yourturn info --format yourfile --qr             # yourfile.here setup link + QR code
+yourturn start --tls-cert fullchain.pem --tls-key privkey.pem --domain turn.example.com
 ```
+
+With an auto-detected address, `yourturn start` follows network changes like the app: it restarts on the new address and prints the new connection details.
 
 **Windows note:** `YourTURN.exe` is a windowed program, so a terminal does not wait for it to finish. For scripts, services and terminals use **`yourturn-cli.exe`** from the same zip — identical features, but a regular console program.
 
@@ -136,7 +155,7 @@ yourturn info --format yourfile --qr             # yourfile.here setup link + QR
 
 The choice is remembered. Good to know:
 
-- The link uses the address the server announces (shown in the panel). If it is on the wrong network (VPN, Ethernet instead of Wi-Fi), set the **Public IP** in Settings.
+- The link uses the address the server announces (shown in the panel), with every transport that is on: UDP, TCP and TLS. If the address is on the wrong network (for example Ethernet instead of Wi-Fi), set the **Public IP** in Settings.
 - **Anyone with the link or QR code can use your relay: it includes the password.** Share it only with your own devices. Change the password to revoke old links.
 - The link always carries the static username and password. Time-limited credentials from the shared secret are never used, because they would expire.
 - If a device can't reach the relay, allow YourTURN through the computer's firewall (on Android: use the same Wi-Fi or hotspot).
@@ -158,7 +177,11 @@ The QR code is drawn with Unicode half blocks, in black on white when the termin
 const pc = new RTCPeerConnection({
   iceServers: [
     { urls: "stun:192.168.1.10:3478" },
-    { urls: "turn:192.168.1.10:3478?transport=udp", username: "yourturn", credential: "<password>" },
+    {
+      urls: ["turn:192.168.1.10:3478?transport=udp", "turn:192.168.1.10:3478?transport=tcp"],
+      username: "yourturn",
+      credential: "<password>",
+    },
   ],
   // iceTransportPolicy: "relay",   // force traffic through the TURN server (handy for testing)
 });
@@ -170,12 +193,26 @@ const pc = new RTCPeerConnection({
 
 By default the server announces your LAN IP, which is perfect for use inside your network. For clients on the internet:
 
-1. Forward **UDP port 3478** (or your port) on your router to this computer.
-2. Forward the **relay ports** as well. Limit them with *Relay ports* (e.g. `49160–49200`) so only a small range needs forwarding.
+1. Forward **UDP port 3478** (or your port) on your router to this computer, and **TCP 3478** for TURN over TCP (plus the TLS port if you use it).
+2. Forward the **relay ports** as well. Limit them with *Relay ports* (e.g. `49160–49200`) so only a small range needs forwarding; without a range they are random. The app and `yourturn start` warn about this when the Public IP is not one of this computer's addresses.
 3. Set **Public IP** to your public address (the **Detect** button / `--public-ip public` finds it).
 4. Allow the ports in the computer's firewall.
 
 On a cloud VM (AWS, GCP, Azure, Hetzner …) the same applies: open the UDP ports in the security group/firewall and use `--public-ip public`.
+
+## TURN over TLS
+
+Some networks only let HTTPS through. TURN over TLS (`turns:`) looks like HTTPS traffic and gets through them, especially on port 443. Browsers check the certificate, so you need a domain name that points to the server and a real certificate for it, for example from [Let's Encrypt](https://letsencrypt.org) (`certbot certonly --standalone -d turn.example.com`). Self-signed certificates are refused.
+
+In the app: *Settings → TURN over TLS*, set the certificate file (`fullchain.pem`), the private key file (`privkey.pem`), the domain and the port. From the command line:
+
+```sh
+yourturn start --tls-cert /etc/letsencrypt/live/turn.example.com/fullchain.pem \
+               --tls-key  /etc/letsencrypt/live/turn.example.com/privkey.pem \
+               --domain turn.example.com --tls-port 443
+```
+
+The connection info then includes `turns:turn.example.com:443?transport=tcp`. Ports below 1024 need administrator/root rights on Linux and macOS (or `sudo setcap cap_net_bind_service=+ep ./yourturn`). Restart the server after renewing the certificate.
 
 ## Time-limited credentials (TURN REST API)
 
@@ -275,9 +312,9 @@ Pushing a version tag builds every platform and attaches the files to a GitHub R
 
 ```sh
 # 1. bump `version` in Cargo.toml and update CHANGELOG.md, then:
-git commit -am "Release v0.2.0"
-git tag v0.2.0
-git push origin main v0.2.0
+git commit -am "Release v0.3.0"
+git tag v0.3.0
+git push origin main v0.3.0
 ```
 
 The Android APK is signed with your key when these repository secrets exist: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (see the Persian guide for creating them). Without them the APK is signed with a temporary key, which installs fine but cannot update an earlier install.
@@ -292,16 +329,17 @@ src/
   bin/yourturn-cli.rs  console executable (same features)
   app.rs             chooses GUI or CLI
   cli.rs             command-line interface (clap)
-  gui/               desktop app (egui/eframe): screens, theme, widgets
-  controller.rs      runs the server in the background for the GUI
-  server.rs          TURN server lifecycle and statistics
+  gui/               desktop app (egui/eframe): screens, theme, widgets, tray
+  controller.rs      runs the server for the GUI and Android, follows network changes
+  server.rs          TURN server lifecycle, relay ports and statistics
+  stream.rs          TURN over TCP and TLS
   auth.rs            static + time-limited credentials
   config.rs          settings, validation, persistence
   net.rs             interface/LAN IP detection, public IP via STUN
   info.rs            connection URLs, iceServers JSON, JS snippet
   yourfile.rs        yourfile.here setup links and QR codes
   logging.rs         in-memory log for the GUI, stderr for the CLI
-tests/server.rs      end-to-end tests (relay data, restarts, auth)
+tests/server.rs      end-to-end tests (UDP/TCP/TLS relaying, restarts, auth, network changes)
 android/
   native/            Rust JNI bridge (libyourturn_android.so)
   app/               Kotlin + Jetpack Compose app, foreground service
@@ -312,7 +350,7 @@ packaging/           macOS Info.plist, Linux .desktop + install script
 
 ## Limitations
 
-- TURN over **UDP** only (the transport browsers use by default). TURN over TCP/TLS (`turns:`) is not supported yet, so clients on networks that block all UDP cannot use it.
+- Relaying to peers is UDP, as with every TURN server; RFC 6062 TCP relaying to peers is not supported (WebRTC doesn't use it).
 - IPv4 relays are announced by default; IPv6 works when you listen on an IPv6 address.
 
 ## License

@@ -6,7 +6,11 @@ enum class Page { Home, Settings, Logs }
 
 enum class ServerState { Stopped, Starting, Running, Stopping, Failed }
 
-/** Editable settings. Numbers are kept as text while typing. */
+/**
+ * Editable settings. Numbers are kept as text while typing. [base] is the JSON
+ * the settings were loaded from, so fields this screen doesn't show (TURN over
+ * TLS, for example) are saved back unchanged.
+ */
 data class ConfigUi(
     val listenAddress: String = "0.0.0.0",
     val port: String = "3478",
@@ -19,10 +23,12 @@ data class ConfigUi(
     val sharedSecret: String = "",
     val yourfileMode: String = "alongside",
     val yourfileUrl: String = "https://yourfile.here",
+    val tcp: Boolean = true,
+    val base: String = "{}",
 ) {
     val relayLimited: Boolean get() = (relayPortMin.toIntOrNull() ?: 0) != 0 || (relayPortMax.toIntOrNull() ?: 0) != 0
 
-    fun toJson(): String = JSONObject().apply {
+    fun toJson(): String = JSONObject(base).apply {
         put("listen_address", listenAddress)
         put("port", port.asPort())
         put("public_ip", publicIp)
@@ -34,6 +40,7 @@ data class ConfigUi(
         put("shared_secret", sharedSecret)
         put("yourfile_mode", yourfileMode)
         put("yourfile_url", yourfileUrl)
+        put("tcp", tcp)
     }.toString()
 
     companion object {
@@ -54,6 +61,8 @@ data class ConfigUi(
                 sharedSecret = o.optString("shared_secret", ""),
                 yourfileMode = o.optString("yourfile_mode", "alongside"),
                 yourfileUrl = o.optString("yourfile_url", "https://yourfile.here"),
+                tcp = o.optBoolean("tcp", true),
+                base = text,
             )
         }
     }
@@ -72,6 +81,13 @@ data class InfoUi(
     val js: String,
     val summary: String,
     val lanOnly: Boolean,
+    /** TURN over TCP and over TLS, if they are on. */
+    val tcpUrl: String? = null,
+    val turnsUrl: String? = null,
+    /** "UDP + TCP" */
+    val transports: String = "UDP",
+    /** Port-forwarding advice when the server is probably behind a router. */
+    val warning: String? = null,
 ) {
     companion object {
         fun fromJson(o: JSONObject) = InfoUi(
@@ -85,9 +101,17 @@ data class InfoUi(
             js = o.optString("js"),
             summary = o.optString("summary"),
             lanOnly = o.optBoolean("lanOnly"),
+            tcpUrl = o.optStringOrNull("tcpUrl"),
+            turnsUrl = o.optStringOrNull("turnsUrl"),
+            transports = o.optString("transports", "UDP"),
+            warning = o.optStringOrNull("warning"),
         )
     }
 }
+
+/** The string at [key], or null when it is missing or JSON null. */
+fun JSONObject.optStringOrNull(key: String): String? =
+    if (isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }
 
 data class StatsUi(val uptime: String, val sessions: Int, val traffic: String)
 
@@ -127,7 +151,10 @@ data class StatusUi(
 
 data class LogLineUi(val time: String, val level: String, val message: String)
 
-data class LocalAddress(val ip: String, val iface: String)
+data class LocalAddress(val ip: String, val iface: String, val virtual: Boolean = false) {
+    /** Interface name, with a note for VPN and virtual interfaces. */
+    val label: String get() = if (virtual) "$iface (VPN/virtual)" else iface
+}
 
 /** How yourfile.here uses the relay, with the line shown next to each choice. */
 enum class RelayMode(val value: String, val label: String, val description: String) {

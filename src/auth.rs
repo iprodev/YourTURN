@@ -92,14 +92,18 @@ impl AuthHandler for Authenticator {
     }
 }
 
+/// Longest lifetime for time-limited credentials (10 years).
+pub const MAX_TTL: Duration = Duration::from_secs(3650 * 86_400);
+
 /// Time-limited credentials: `username = "<unix-expiry>[:<user-id>]"`,
-/// `password = base64(HMAC-SHA1(secret, username))`.
+/// `password = base64(HMAC-SHA1(secret, username))`. `ttl` is capped at
+/// [`MAX_TTL`].
 pub fn generate_rest_credentials(
     shared_secret: &str,
     ttl: Duration,
     user_id: Option<&str>,
 ) -> (String, String) {
-    let expiry = unix_now() + ttl.as_secs();
+    let expiry = unix_now().saturating_add(ttl.min(MAX_TTL).as_secs());
     let username = match user_id.map(str::trim).filter(|u| !u.is_empty()) {
         Some(id) => format!("{expiry}:{id}"),
         None => expiry.to_string(),
@@ -162,6 +166,12 @@ mod tests {
         assert!(user.ends_with(":web"));
         let key = auth.auth_handle(&user, "r", addr()).unwrap();
         assert_eq!(key, generate_auth_key(&user, "r", &pass));
+
+        // An absurd TTL is capped instead of wrapping around into the past.
+        let before = unix_now();
+        let (user, _) = generate_rest_credentials(secret, Duration::MAX, None);
+        let expiry = rest_expiry(&user).unwrap();
+        assert!((before..=unix_now()).contains(&(expiry - MAX_TTL.as_secs())));
 
         let expired = format!("{}:web", unix_now() - 10);
         assert!(auth.auth_handle(&expired, "r", addr()).is_err());

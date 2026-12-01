@@ -3,8 +3,10 @@
 //! `App` owns the state and the actions (turn on/off, copy, settings, logs);
 //! `screens` only lays things out.
 
+mod instance;
 mod screens;
 mod theme;
+mod tray;
 mod widgets;
 mod yourfile_panel;
 
@@ -32,10 +34,24 @@ use theme::{regular, semibold, Palette};
 const ICON_PNG: &[u8] = include_bytes!("../../assets/icon-256.png");
 const NOTICE_DURATION: Duration = Duration::from_millis(1800);
 const DEFAULT_RELAY_RANGE: (u16, u16) = (49152, 65535);
+/// How often the address preview is refreshed while the server is off. (A
+/// running server follows the network by itself.)
+const NETWORK_REFRESH: Duration = Duration::from_secs(5);
 
-/// Opens the desktop app and blocks until its window is closed.
+/// Opens the desktop app and blocks until it quits. If it already runs (maybe
+/// hidden in the tray), its window is shown instead.
 pub fn run(config_path: Option<PathBuf>) -> anyhow::Result<()> {
     logging::init(false, false);
+
+    let config_path = config_path.or_else(default_config_path);
+    let listener = match instance::claim(config_path.as_deref()) {
+        instance::Claim::First(listener) => Some(listener),
+        instance::Claim::AlreadyRunning => {
+            eprintln!("{APP_NAME} is already running; its window has been brought up.");
+            return Ok(());
+        }
+        instance::Claim::Unknown => None,
+    };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
@@ -55,6 +71,9 @@ pub fn run(config_path: Option<PathBuf>) -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
+            if let Some(listener) = listener {
+                instance::serve(listener, cc.egui_ctx.clone());
+            }
             Ok(Box::new(App::new(&cc.egui_ctx, config_path)?))
         }),
     )
@@ -94,6 +113,7 @@ pub(crate) struct App {
     config_path: Option<PathBuf>,
     addresses: Vec<LocalAddress>,
     lan_ip: Option<IpAddr>,
+    network_checked: Instant,
     show_password: bool,
     show_secret: bool,
     public_ip_job: Option<Receiver<Result<IpAddr, String>>>,
@@ -107,6 +127,10 @@ pub(crate) struct App {
     yourfile_open: bool,
     /// QR code texture for the current yourfile.here link.
     qr_cache: Option<(String, egui::TextureHandle)>,
+    /// Tray (menu bar) icon, if the desktop has a tray.
+    tray: Option<tray::Tray>,
+    /// Quit was chosen: let the window close even with the server on.
+    quitting: bool,
 }
 
 impl App {
@@ -117,7 +141,6 @@ impl App {
         let repaint = ctx.clone();
         let controller = Controller::new(move || repaint.request_repaint())?;
 
-        let config_path = config_path.or_else(default_config_path);
         let config = match &config_path {
             Some(path) => match Config::load_or_create(path) {
                 Ok(outcome) => {
@@ -144,6 +167,7 @@ impl App {
             config_path,
             addresses: Vec::new(),
             lan_ip: None,
+            network_checked: Instant::now(),
             show_password: false,
             show_secret: false,
             public_ip_job: None,
@@ -154,6 +178,8 @@ impl App {
             page: Page::Home,
             yourfile_open: false,
             qr_cache: None,
+            tray: tray::Tray::new(ctx, ICON_PNG),
+            quitting: false,
         };
         app.refresh_network();
         log::info!("{APP_NAME} {VERSION} ready.");
@@ -165,6 +191,7 @@ impl App {
     fn refresh_network(&mut self) {
         self.addresses = net::local_addresses();
         self.lan_ip = net::detect_local_ip(false);
+        self.network_checked = Instant::now();
     }
 
     fn save_config(&mut self) {
@@ -218,7 +245,10 @@ impl App {
         self.notify(NoticeKind::Info, format!("Copied {what}"));
     }
 
-    fn poll_background(&mut self) {
+    fn poll_background(&mut self, status: &Status) {
+        if !status.is_running() && self.network_checked.elapsed() >= NETWORK_REFRESH {
+            self.refresh_network();
+        }
         if let Some(job) = &self.public_ip_job {
             match job.try_recv() {
                 Ok(Ok(ip)) => {
@@ -237,9 +267,15 @@ impl App {
             }
         }
         if logging::generation() != self.logs_generation {
-            let (generation, lines) = logging::snapshot();
-            self.logs_generation = generation;
-            self.logs = lines;
+            let delta = logging::since(self.logs_generation);
+            if delta.reset {
+                self.logs = delta.lines;
+            } else {
+                self.logs.extend(delta.lines);
+                let excess = self.logs.len().saturating_sub(logging::MAX_LINES);
+                self.logs.drain(..excess);
+            }
+            self.logs_generation = delta.generation;
         }
         if self
             .notice
@@ -285,7 +321,7 @@ impl App {
             Status::Failed(message) => ("Could not start".into(), message.clone()),
             Status::Running { info, .. } => (
                 "Server is running".into(),
-                format!("{} · UDP", info.address()),
+                format!("{} · {}", info.address(), info.transports()),
             ),
         };
         StatusView { title, subtitle }
@@ -304,6 +340,15 @@ impl App {
             }
             _ => ["—".into(), "—".into(), "—".into()],
         }
+    }
+
+    /// Connection info the current settings would give (while stopped).
+    fn preview_info(&self) -> Option<ServerInfo> {
+        let lan_ip = self.lan_ip;
+        self.config
+            .resolve_with(|_| lan_ip)
+            .ok()
+            .map(|rc| ServerInfo::preview(&rc))
     }
 
     pub(crate) fn network_hint(info: &ServerInfo) -> String {
@@ -342,11 +387,14 @@ impl App {
     pub(crate) fn connection_rows(&mut self, ui: &mut Ui, info: &ServerInfo, label_width: f32) {
         let p = self.palette;
         let ctx = ui.ctx().clone();
-        for (label, value) in [
-            ("TURN URL", info.turn_url()),
-            ("STUN URL", info.stun_url()),
-            ("Username", info.username.clone()),
-        ] {
+        let rows = [
+            Some(("TURN URL", info.turn_url())),
+            info.turn_tcp_url().map(|url| ("TURN (TCP)", url)),
+            info.turns_url().map(|url| ("TURN (TLS)", url)),
+            Some(("STUN URL", info.stun_url())),
+            Some(("Username", info.username.clone())),
+        ];
+        for (label, value) in rows.into_iter().flatten() {
             if widgets::kv_row(ui, &p, label, &value, None, label_width).0 {
                 self.copy(&ctx, &label.to_lowercase(), value);
             }
@@ -410,7 +458,7 @@ impl App {
                         ui.close();
                     }
                     for a in &self.addresses {
-                        if ui.button(format!("{} — {}", a.ip, a.interface)).clicked() {
+                        if ui.button(address_label(a)).clicked() {
                             self.config.listen_address = a.ip.to_string();
                             ui.close();
                         }
@@ -428,14 +476,20 @@ impl App {
             field_label(
                 ui,
                 &p,
-                "Port (UDP)",
-                "UDP port for STUN/TURN. The standard port is 3478.",
+                "Port",
+                "Port for STUN/TURN over UDP (and TCP). The standard port is 3478.",
             );
-            ui.add(
-                egui::DragValue::new(&mut self.config.port)
-                    .range(1..=65535)
-                    .speed(1.0),
-            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.config.port)
+                        .range(1..=65535)
+                        .speed(1.0),
+                );
+                ui.checkbox(&mut self.config.tcp, "Also over TCP")
+                    .on_hover_text(
+                        "Accept TURN over TCP on the same port, for networks that block UDP.",
+                    );
+            });
 
             field_label(
                 ui,
@@ -460,7 +514,7 @@ impl App {
                         ui.close();
                     }
                     for a in &self.addresses {
-                        if ui.button(format!("{} — {}", a.ip, a.interface)).clicked() {
+                        if ui.button(address_label(a)).clicked() {
                             self.config.public_ip = a.ip.to_string();
                             ui.close();
                         }
@@ -500,6 +554,85 @@ impl App {
                     ui.label(RichText::new("any port").color(p.muted));
                 }
             });
+            // Behind a router, random relay ports can't be forwarded.
+            if let Some(hint) = self
+                .preview_info()
+                .and_then(|i| i.port_forwarding_hint(&self.addresses))
+            {
+                ui.add_space(4.0);
+                ui.label(RichText::new(hint).font(regular(12.0)).color(p.warning));
+            }
+        });
+
+        ui.add_space(12.0);
+        widgets::card(ui, &p, |ui| {
+            widgets::section_title(ui, &p, "TURN over TLS (optional)");
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "For networks that only let HTTPS through. Needs a certificate for your \
+                     domain, e.g. from Let's Encrypt: browsers refuse self-signed ones.",
+                )
+                .font(regular(12.0))
+                .color(p.muted),
+            );
+
+            field_label(
+                ui,
+                &p,
+                "Certificate file (PEM)",
+                "Certificate chain, e.g. fullchain.pem.",
+            );
+            field_row(ui, |ui| {
+                text_field(
+                    ui,
+                    &p,
+                    &mut self.config.tls_cert,
+                    "/path/to/fullchain.pem",
+                    invalid(Field::Tls),
+                );
+            });
+            field_label(
+                ui,
+                &p,
+                "Private key file (PEM)",
+                "The certificate's key, e.g. privkey.pem.",
+            );
+            field_row(ui, |ui| {
+                text_field(
+                    ui,
+                    &p,
+                    &mut self.config.tls_key,
+                    "/path/to/privkey.pem",
+                    invalid(Field::Tls),
+                );
+            });
+            field_label(
+                ui,
+                &p,
+                "Domain",
+                "Name in the turns: URL; it must match the certificate. Empty = the relay IP.",
+            );
+            field_row(ui, |ui| {
+                text_field(
+                    ui,
+                    &p,
+                    &mut self.config.domain,
+                    "turn.example.com",
+                    invalid(Field::Domain),
+                );
+            });
+            field_label(
+                ui,
+                &p,
+                "TLS port",
+                "TCP port for TURN over TLS. Standard: 5349; 443 passes most firewalls.",
+            );
+            ui.add(
+                egui::DragValue::new(&mut self.config.tls_port)
+                    .range(1..=65535)
+                    .speed(1.0),
+            );
         });
 
         ui.add_space(12.0);
@@ -586,6 +719,21 @@ impl App {
                         .margin(egui::vec2(8.0, 6.0))
                         .text_color_opt(invalid(Field::SharedSecret).then_some(p.danger)),
                 );
+            });
+        });
+
+        ui.add_space(12.0);
+        widgets::card(ui, &p, |ui| {
+            widgets::section_title(ui, &p, "This app");
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.config.background,
+                "Keep the server running when the window is closed",
+            )
+            .on_hover_text(if cfg!(any(windows, target_os = "macos")) {
+                "The window goes to the tray; open it or quit from the tray icon."
+            } else {
+                "The window is minimized; turn the server off to quit."
             });
         });
 
@@ -693,17 +841,74 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.poll_background();
-        self.palette = Palette::for_theme(ui.ctx().theme());
+/// Brings the window back (from the tray, minimized or behind others).
+pub(crate) fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
+}
+
+impl App {
+    /// Tray clicks, and closing the window while the server runs. Runs also
+    /// while the window is hidden.
+    fn handle_tray_and_close(&mut self, ctx: &egui::Context) {
         let status = self.controller.status();
+        if let Some(tray) = &mut self.tray {
+            tray.show_running(status.is_running() || status.is_busy());
+            for action in tray.actions() {
+                match action {
+                    tray::TrayAction::Show => show_window(ctx),
+                    tray::TrayAction::Toggle => self.toggle_server(&status),
+                    tray::TrayAction::Quit => {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        let server_on = status.is_running() || status.is_busy();
+        if close_requested && !self.quitting && server_on && self.config.background {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // Windows and macOS always show tray icons. Linux desktops may
+            // not, so there the window is minimized and stays reachable.
+            if self.tray.is_some() && cfg!(any(windows, target_os = "macos")) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                log::info!(
+                    "The window is closed; the server keeps running. Use the tray icon to open \
+                     {APP_NAME} again or to quit."
+                );
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                self.notify(
+                    NoticeKind::Info,
+                    "Still running. Turn the server off to quit.",
+                );
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_tray_and_close(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let status = self.controller.status();
+        self.poll_background(&status);
+        self.palette = Palette::for_theme(ui.ctx().theme());
 
         screens::show(self, ui, &status);
         yourfile_panel::show(self, ui.ctx(), &status);
 
         if status.is_running() || status.is_busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
+        } else {
+            // Keeps the address preview current.
+            ui.ctx().request_repaint_after(NETWORK_REFRESH);
         }
         if let Some(notice) = &self.notice {
             ui.ctx()
@@ -717,6 +922,12 @@ impl Drop for App {
         self.save_config();
         // `controller` is dropped right after this and stops the server.
     }
+}
+
+/// `192.168.1.5 — wlan0`, with a note for VPN and virtual interfaces.
+fn address_label(a: &LocalAddress) -> String {
+    let note = if a.is_virtual { " (VPN/virtual)" } else { "" };
+    format!("{} — {}{note}", a.ip, a.interface)
 }
 
 fn field_label(ui: &mut Ui, p: &Palette, text: &str, help: &str) {

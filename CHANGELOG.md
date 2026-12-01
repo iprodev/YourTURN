@@ -4,6 +4,40 @@ All notable changes to YourTURN are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-01
+
+### Added
+- TURN over TCP on the main port (on by default), for networks that block
+  UDP, and optional TURN over TLS (`turns:`) with your own certificate,
+  domain and port. The connection info, `iceServers` JSON and yourfile.here
+  links carry every transport that is on. CLI: `--tcp`, `--tls-cert`,
+  `--tls-key`, `--tls-port`, `--domain`.
+- Desktop: a tray icon (menu bar on macOS) to open the app, turn the server
+  on or off, or quit. Closing the window while the server runs keeps it
+  running (hidden in the tray on Windows and macOS, minimized on Linux);
+  *Settings → This app* turns that off. Starting the app again shows the
+  running window instead of opening a second one.
+- A warning when the Public IP is not one of this device's addresses (behind
+  a router) but the relay ports are not limited, so they can't be forwarded.
+- Address lists mark VPN and virtual interfaces.
+
+### Changed
+- The server follows network changes by itself on every platform: with an
+  auto-detected address, a new Wi-Fi, DHCP lease or hotspot restarts it on
+  the new address (desktop and `yourturn start` too, not only Android).
+- Android: the app keeps its page and the yourfile.here sheet when the phone
+  is turned or the theme changes; logs are updated incrementally, settings
+  are saved shortly after typing stops, and work runs off the main thread.
+
+### Fixed
+- With a VPN on, the auto-detected address was the VPN's, which other
+  devices on the LAN can't reach. The LAN address is used now.
+- Android: a network change during a restart could leave the server off
+  without a message.
+- Small relay port ranges failed to allocate although ports were free.
+- `yourturn credentials` with a huge `--ttl` produced credentials that had
+  already expired; the TTL is now limited to 10 years.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
