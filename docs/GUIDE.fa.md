@@ -420,34 +420,6 @@ cargo clippy --all-targets --no-default-features -- -D warnings
 
 ساخت آزمایشی (بدون تگ) هیچ‌کدام از مرحله‌های ۳ تا ۵ را انجام نمی‌دهد؛ فقط image را می‌سازد و امتحان می‌کند.
 
-### امضای برنامهٔ ویندوز (SignPath Foundation)
-
-برنامه‌های ویندوز فعلاً امضا ندارند و ویندوز «Unknown publisher» نشان می‌دهد. [SignPath Foundation](https://signpath.org/) برای پروژه‌های متن‌باز رایگان امضا می‌کند. سمت مخزن آماده است و تا وقتی تنظیم نشده، هیچ چیزی در release عوض نمی‌شود:
-
-- صفحهٔ **Code signing policy** در [README](../README.md#code-signing-policy) (شرط SignPath).
-- مرحلهٔ امضا در `release.yml` که فقط وقتی متغیر `SIGNPATH_ORGANIZATION_ID` تنظیم شده باشد اجرا می‌شود.
-- پیکربندی آنچه امضا می‌شود: `packaging/windows/signpath-artifact-configuration.xml`.
-
-کارهایی که خودتان باید انجام دهید:
-
-1. روی حساب GitHub تأیید دومرحله‌ای (2FA) را روشن کنید. SignPath این را برای GitHub و حساب SignPath شرط کرده است.
-2. در [signpath.org](https://signpath.org/) دکمهٔ **Apply** را بزنید و فرم را برای مخزن `iprodev/YourTURN` پر کنید. پذیرش با خود آن‌هاست.
-3. بعد از پذیرش، در SignPath:
-   - trusted build system با نام **GitHub.com** را به سازمان و پروژه وصل کنید و GitHub App مربوط به SignPath را روی مخزن نصب کنید.
-   - در پروژه، محتوای `packaging/windows/signpath-artifact-configuration.xml` را به‌عنوان artifact configuration بگذارید.
-   - برای CI یک API token بسازید که اجازهٔ ثبت درخواست امضا (submitter) داشته باشد.
-4. در گیت‌هاب، **Settings ← Secrets and variables ← Actions**:
-   - در تب Secrets: ‏`SIGNPATH_API_TOKEN`
-   - در تب Variables: ‏`SIGNPATH_ORGANIZATION_ID` (شناسهٔ سازمان در SignPath). اگر نام پروژه یا سیاست امضا با پیش‌فرض فرق دارد: `SIGNPATH_PROJECT_SLUG` (پیش‌فرض `yourturn`) و `SIGNPATH_SIGNING_POLICY_SLUG` (پیش‌فرض `release-signing`).
-
-از آن به بعد در هر release:
-
-- ساخت ویندوز دو برنامه را به SignPath می‌دهد و **منتظر تأیید دستی شما** می‌ماند (حداکثر ۴ ساعت). لینک درخواست در لاگ همان مرحله است؛ در SignPath آن را Approve کنید.
-- بعد از تأیید، برنامه‌های امضاشده در zip و فایل‌های `.exe` مستقیم قرار می‌گیرند. اگر امضا معتبر نباشد ساخت با خطا متوقف می‌شود.
-- ساخت آزمایشی (بدون تگ) امضا نمی‌شود.
-
-دو نکته: نام ناشری که ویندوز نشان می‌دهد «SignPath Foundation» است، نه نام شما. و امضا هشدار SmartScreen را فوری حذف نمی‌کند؛ با زیاد شدن دانلودها کم‌کم برداشته می‌شود.
-
 ### روش ۱: از ترمینال (پیشنهادی)
 
 نسخهٔ اپ اندروید هم از `Cargo.toml` خوانده می‌شود. پس فقط همین یک جا را عوض کنید (نسخهٔ `android/native/Cargo.toml` را هم برای یکدستی هم‌زمان بالا ببرید).

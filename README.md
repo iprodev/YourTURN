@@ -66,7 +66,7 @@ Get the latest build from the **[Releases page](https://github.com/iprodev/YourT
 Each release also has a `SHA256SUMS.txt` file.
 
 > **First start notes**
-> - **Windows:** the program is not signed with a publisher certificate yet (see the [code signing policy](#code-signing-policy)). The browser may ask whether to keep the download (*Keep*), and SmartScreen may warn about an unknown publisher → *More info* → *Run anyway*. Allow access when Windows Firewall asks.
+> - **Windows:** the program is not signed with a publisher certificate. The browser may ask whether to keep the download (*Keep*), and SmartScreen may warn about an unknown publisher → *More info* → *Run anyway*. Allow access when Windows Firewall asks.
 > - **macOS:** the app is not notarized, so the first start is blocked. Try to open it once, then go to *System Settings → Privacy & Security* and click **Open Anyway** next to YourTURN. On macOS 14 and earlier, right-click **YourTURN.app** → *Open* → *Open* does the same. Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/YourTURN.app`.
 > - **Linux:** a normal desktop with X11 or Wayland and OpenGL is all that is needed.
 
@@ -451,30 +451,10 @@ android/
   native/            Rust JNI bridge (libyourturn_android.so)
   app/               Kotlin + Jetpack Compose app, foreground service
 assets/              icon (SVG/PNG/ICO/ICNS) and the Inter font
-packaging/           macOS Info.plist, Linux .desktop + install script, service installer, SignPath configuration
+packaging/           macOS Info.plist, Linux .desktop + install script, service installer
 Dockerfile           container image of the command-line server
 .github/workflows/   CI and release automation
 ```
-
-## Code signing policy
-
-**Windows.** Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-> **Status: not active yet.** The project is applying to SignPath Foundation's programme for open source software. Until it is accepted, the Windows programs of a release are not signed. From then on, `yourturn-windows-amd64.exe`, `yourturn-cli-windows-amd64.exe` and the two programs in the Windows zip carry the signature of *SignPath Foundation*.
-
-- **What is signed:** only the two Windows programs of a release, built from this repository by its release workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml)) on GitHub's own build machines. Nothing built elsewhere, and no programs of other projects.
-- **Every release is approved by hand** before it is signed.
-
-Team roles:
-
-- Committers and reviewers: [iprodev](https://github.com/iprodev)
-- Approvers: [iprodev](https://github.com/iprodev)
-
-**Privacy.** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. In detail: YourTURN collects nothing and does not look for updates. It relays the traffic of the devices you give its address and password to, and it asks public STUN servers for this network's public address only when you use *Detect* or `--public-ip public`.
-
-**Removing it.** The Windows programs are not installed: delete the file. The settings are in `%APPDATA%\iprodev\YourTURN`; delete that folder too to remove them. On Linux, `./install.sh --uninstall` and `sudo sh install-service.sh --uninstall` undo what the installers did.
-
-**Other systems.** The Android APK is signed with the project's own key, the macOS app is signed ad hoc (not notarized), and every release lists the checksums of its files in `SHA256SUMS.txt`.
 
 ## Limitations
 

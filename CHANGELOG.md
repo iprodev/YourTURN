@@ -12,11 +12,6 @@ project uses [Semantic Versioning](https://semver.org/).
   macOS app as a disk image (`yourturn-macos-universal.dmg`), next to the
   zip archives.
 
-- A code signing policy (README) and, in the release workflow, signing of
-  the Windows programs through SignPath Foundation. It is not active yet:
-  the project still has to be accepted there, and until then the Windows
-  programs stay unsigned.
-
 ### Changed
 - The first-start notes for macOS describe *System Settings → Privacy &
   Security → Open Anyway*: since macOS 15 a right-click no longer opens an

@@ -10,14 +10,6 @@ name: Release
 #   ANDROID_KEY_PASSWORD   the signing key of the Android app
 #   CARGO_REGISTRY_TOKEN   a crates.io token; without it the crate is not
 #                          published and everything else works as usual
-#   SIGNPATH_API_TOKEN     signs the Windows programs of a release through
-#                          SignPath (see "Code signing policy" in the README)
-#
-# Variables (same page, "Variables" tab). Signing is off until the first one
-# is set:
-#   SIGNPATH_ORGANIZATION_ID       the SignPath organization
-#   SIGNPATH_PROJECT_SLUG          default: yourturn
-#   SIGNPATH_SIGNING_POLICY_SLUG   default: release-signing
 #
 # Triggered by:
 #   * pushing a tag like v1.2.3            (git tag v1.2.3 && git push origin v1.2.3)
@@ -38,8 +30,6 @@ on:
 
 permissions:
   contents: write
-  # SignPath reads the run and its artifact to check where a program was built.
-  actions: read
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -130,53 +120,6 @@ jobs:
           BIN="target/${{ matrix.target }}/release/yourturn-cli"
           "$BIN" --version
           "$BIN" info --config "$RUNNER_TEMP/yourturn.toml" --format urls
-
-      # Code signing for Windows, through SignPath (certificate by SignPath
-      # Foundation). Only for a release, and only once the repository
-      # variable SIGNPATH_ORGANIZATION_ID is set; test builds stay unsigned.
-      # SignPath takes the programs from this run's own artifact, which is
-      # how it knows they were built here from this repository.
-      - name: Hand the Windows programs to SignPath
-        id: unsigned
-        if: runner.os == 'Windows' && env.TAG != '' && vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: actions/upload-artifact@v7
-        with:
-          name: windows-unsigned
-          path: |
-            target/${{ matrix.target }}/release/yourturn.exe
-            target/${{ matrix.target }}/release/yourturn-cli.exe
-          if-no-files-found: error
-          retention-days: 1
-
-      # Every release is approved by hand in SignPath; this step waits for
-      # that (the link to the request is in its log).
-      - name: Sign (waits for approval in SignPath)
-        if: steps.unsigned.outcome == 'success'
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'yourturn' }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
-          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
-          parameters: |
-            version: "${{ env.VERSION }}"
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 14400
-          output-artifact-directory: signed
-
-      - name: Use the signed programs
-        if: steps.unsigned.outcome == 'success'
-        shell: pwsh
-        run: |
-          foreach ($name in 'yourturn.exe', 'yourturn-cli.exe') {
-            $signature = Get-AuthenticodeSignature "signed/$name"
-            if ($signature.Status -ne 'Valid') {
-              throw "$name came back without a valid signature: $($signature.Status)"
-            }
-            Write-Host "$name signed by $($signature.SignerCertificate.Subject)"
-            Copy-Item "signed/$name" "target/${{ matrix.target }}/release/$name" -Force
-          }
 
       - name: Package
         shell: bash
@@ -479,8 +422,6 @@ jobs:
 
       - name: Checksums
         run: |
-          # What was handed to SignPath for signing is not a release file.
-          rm -f dist/yourturn.exe dist/yourturn-cli.exe
           # The installer of the Linux service is downloaded by its users.
           cp packaging/linux/install-service.sh dist/
           cd dist
@@ -512,7 +453,7 @@ jobs:
           | Android, 32-bit ARM (older phones) | \`yourturn-${VERSION}-android-armeabi-v7a.apk\` |
           | Android, x86_64 (emulators, Chromebooks) | \`yourturn-${VERSION}-android-x86_64.apk\` |
 
-          Download and run — no installation or extra software needed. See the README for the first start on Windows and macOS, and for the [code signing policy](https://github.com/${GITHUB_REPOSITORY}#code-signing-policy).
+          Download and run — no installation or extra software needed. See the README for the first start on Windows and macOS.
 
           On a Linux server, download the command-line program and run it:
 
