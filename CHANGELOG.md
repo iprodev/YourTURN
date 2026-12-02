@@ -4,6 +4,15 @@ All notable changes to YourTURN are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-02
+
+### Changed
+- Linux servers: the command-line program is now attached to each release as
+  a plain static executable for x86_64, ARM64 and 32-bit ARMv7
+  (`yourturn-linux-amd64`, `yourturn-linux-arm64`, `yourturn-linux-armv7`).
+  Download it with one `curl` and run it; nothing to extract or install.
+  These replace the `linux-x86_64-headless` archive.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

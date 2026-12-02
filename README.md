@@ -37,7 +37,7 @@
 - **Time-limited credentials** (TURN REST API, compatible with coturn's `use-auth-secret`) alongside a static user.
 - **Public IP detection** via STUN for servers behind NAT or in the cloud, and an optional **relay port range** for firewalls.
 - **One-scan setup for [yourfile.here](https://yourfile.here):** a link and QR code that point yourfile.here at your relay.
-- **Cross-platform:** Windows, macOS (Apple Silicon & Intel), Linux (x86_64 & ARM64), a fully static headless Linux build, and **Android** with a background service.
+- **Cross-platform:** Windows, macOS (Apple Silicon & Intel), Linux (x86_64 & ARM64), static command-line executables for Linux servers (x86_64, ARM64, ARMv7), and **Android** with a background service.
 - Pure Rust, built on the [`turn`](https://crates.io/crates/turn) crate from the webrtc-rs project.
 
 ## Download
@@ -49,7 +49,7 @@ Get the latest build from the **[Releases page](https://github.com/iprodev/YourT
 | Windows 10/11 (64-bit) | `yourturn-<version>-windows-x86_64.zip` | Unzip, double-click **YourTURN.exe** |
 | macOS 11+ (Apple Silicon & Intel) | `yourturn-<version>-macos-universal.zip` | Unzip, move **YourTURN.app** to Applications, open it |
 | Linux desktop (x86_64 / ARM64) | `yourturn-<version>-linux-<arch>.tar.gz` | Extract, run `./yourturn` (or `./install.sh` for a menu entry) |
-| Linux server, no GUI (static) | `yourturn-<version>-linux-x86_64-headless.tar.gz` | Extract, run `./yourturn start` |
+| Linux server, command line only | `yourturn-linux-amd64` (x86_64), `yourturn-linux-arm64` (ARM64), `yourturn-linux-armv7` (32-bit ARM) | One static executable, nothing to extract or install: see [below](#linux-servers) |
 | Android 8.0+, any phone | `yourturn-<version>-android-universal.apk` | Open the file on the phone and install it |
 | Android, one architecture | `…-android-arm64-v8a.apk` (most phones), `…-android-armeabi-v7a.apk` (older 32-bit phones), `…-android-x86_64.apk` (emulators, Chromebooks) | Smaller download; pick the universal APK if unsure |
 
@@ -59,6 +59,19 @@ Each release also has a `SHA256SUMS.txt` file.
 > - **Windows:** SmartScreen may warn about an unknown publisher → *More info* → *Run anyway*. Allow access when Windows Firewall asks.
 > - **macOS:** the app is not notarized. Right-click **YourTURN.app** → *Open* → *Open* (only the first time), or run `xattr -dr com.apple.quarantine /Applications/YourTURN.app`.
 > - **Linux:** a normal desktop with X11 or Wayland and OpenGL is all that is needed.
+
+### Linux servers
+
+The command-line program is a single static file that runs on any Linux distribution (no GUI, no libraries needed). Download the one for your CPU and run it:
+
+```sh
+# x86_64: yourturn-linux-amd64 · ARM64: yourturn-linux-arm64 · 32-bit ARM: yourturn-linux-armv7
+curl -Lo yourturn https://github.com/iprodev/YourTURN/releases/latest/download/yourturn-linux-amd64
+chmod +x yourturn
+./yourturn start --public-ip public
+```
+
+`uname -m` tells you the CPU: `x86_64` → amd64, `aarch64` → arm64, `armv7l` → armv7. To install it for every user: `sudo install yourturn /usr/local/bin/`. See [Using the command line](#using-the-command-line) and [Running as a Linux service](#running-as-a-linux-service).
 
 ## Using the app
 
@@ -259,7 +272,7 @@ StateDirectory=yourturn
 WantedBy=multi-user.target
 ```
 
-Use the headless build, then `sudo systemctl enable --now yourturn` and `journalctl -u yourturn -f` for the log. The environment variables override the settings file, which the service creates in its own state directory. The service stops cleanly on `SIGTERM`.
+Install the [command-line program](#linux-servers) as `/usr/local/bin/yourturn`, then `sudo systemctl enable --now yourturn` and `journalctl -u yourturn -f` for the log. The environment variables override the settings file, which the service creates in its own state directory. The service stops cleanly on `SIGTERM`.
 
 ## Settings file
 
@@ -282,6 +295,14 @@ git clone https://github.com/iprodev/YourTURN.git
 cd YourTURN
 cargo build --release                         # target/release/yourturn (+ yourturn-cli)
 cargo build --release --no-default-features   # headless build without the GUI
+```
+
+The static Linux executables of the releases are built with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), which cross-compiles from any machine:
+
+```sh
+pip install cargo-zigbuild ziglang
+rustup target add aarch64-unknown-linux-musl          # or x86_64-unknown-linux-musl, armv7-unknown-linux-musleabihf
+cargo zigbuild --release --no-default-features --target aarch64-unknown-linux-musl
 ```
 
 Run the checks used by CI:
@@ -312,9 +333,9 @@ Pushing a version tag builds every platform and attaches the files to a GitHub R
 
 ```sh
 # 1. bump `version` in Cargo.toml and update CHANGELOG.md, then:
-git commit -am "Release v0.3.0"
-git tag v0.3.0
-git push origin main v0.3.0
+git commit -am "Release v0.3.1"
+git tag v0.3.1
+git push origin main v0.3.1
 ```
 
 The Android APK is signed with your key when these repository secrets exist: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (see the Persian guide for creating them). Without them the APK is signed with a temporary key, which installs fine but cannot update an earlier install.

@@ -54,11 +54,17 @@ cargo build --release --no-default-features
 
 ### نسخهٔ کاملاً استاتیک لینوکس (بدون وابستگی به glibc)
 
+فایل‌های خط فرمان لینوکس در Release با [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) ساخته می‌شوند. با آن از هر سیستمی می‌شود برای هر سه معماری ساخت:
+
 ```sh
-sudo apt install musl-tools
-rustup target add x86_64-unknown-linux-musl
-cargo build --release --no-default-features --target x86_64-unknown-linux-musl
+pip install cargo-zigbuild ziglang
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
+cargo zigbuild --release --no-default-features --target x86_64-unknown-linux-musl        # amd64
+cargo zigbuild --release --no-default-features --target aarch64-unknown-linux-musl       # arm64
+cargo zigbuild --release --no-default-features --target armv7-unknown-linux-musleabihf   # armv7
 ```
+
+خروجی در `target/<target>/release/yourturn` است: یک فایل اجرایی تنها که روی هر توزیع لینوکسی اجرا می‌شود.
 
 > در ویندوز، فایل `.cargo/config.toml` باعث می‌شود کتابخانهٔ C به‌صورت استاتیک لینک شود؛ پس فایل exe روی ویندوز تازه‌نصب‌شده هم بدون Visual C++ Redistributable اجرا می‌شود. آیکون و اطلاعات نسخه هم با `build.rs` داخل exe قرار می‌گیرد.
 
@@ -112,6 +118,21 @@ yourturn start --tls-cert /etc/letsencrypt/live/turn.example.com/fullchain.pem \
 در برنامهٔ گرافیکی همین‌ها در **Settings ← TURN over TLS** هستند. گواهی self-signed را مرورگرها قبول نمی‌کنند. پورت‌های زیر 1024 در لینوکس و macOS دسترسی root می‌خواهند (یا `sudo setcap cap_net_bind_service=+ep ./yourturn`). بعد از تمدید گواهی، سرور را یک بار خاموش و روشن کنید. در اندروید فقط TCP هست، نه TLS.
 
 > **نکتهٔ ویندوز:** `YourTURN.exe` برنامهٔ پنجره‌ای است و ترمینال منتظر پایانش نمی‌ماند. برای ترمینال، اسکریپت و سرویس از `yourturn-cli.exe` استفاده کنید.
+
+### نصب مستقیم روی سرور لینوکس
+
+نسخهٔ خط فرمان لینوکس یک فایل اجرایی استاتیک است (بدون GUI و بدون نیاز به هیچ کتابخانه‌ای) و مستقیم از Release دانلود می‌شود، بدون zip یا tar:
+
+```sh
+# amd64 (x86_64):  yourturn-linux-amd64
+# arm64 (aarch64): yourturn-linux-arm64
+# armv7 (۳۲ بیتی): yourturn-linux-armv7
+curl -Lo yourturn https://github.com/iprodev/YourTURN/releases/latest/download/yourturn-linux-amd64
+chmod +x yourturn
+./yourturn start --public-ip public
+```
+
+معماری سیستم را `uname -m` نشان می‌دهد: `x86_64` یعنی amd64، ‏`aarch64` یعنی arm64 و `armv7l` یعنی armv7. برای نصب برای همهٔ کاربران: `sudo install yourturn /usr/local/bin/`.
 
 ---
 
@@ -278,7 +299,7 @@ cargo clippy --all-targets --no-default-features -- -D warnings
 
 ## ۵. انتشار نسخهٔ جدید (Release)
 
-فایل `.github/workflows/release.yml` با ساخته شدن هر تگ نسخه (مثل `v0.3.0`) به‌طور خودکار این کارها را انجام می‌دهد:
+فایل `.github/workflows/release.yml` با ساخته شدن هر تگ نسخه (مثل `v0.3.1`) به‌طور خودکار این کارها را انجام می‌دهد:
 
 1. نسخه را از نام تگ می‌خواند. اگر با `Cargo.toml` فرق داشته باشد، هشدار می‌دهد و با نسخهٔ تگ می‌سازد.
 2. فایل‌های آمادهٔ اجرا را می‌سازد:
@@ -289,7 +310,9 @@ cargo clippy --all-targets --no-default-features -- -D warnings
    | `yourturn-X.Y.Z-macos-universal.zip` | macOS 11 به بعد، Apple Silicon و Intel (شامل `YourTURN.app`) |
    | `yourturn-X.Y.Z-linux-x86_64.tar.gz` | لینوکس دسکتاپ ۶۴ بیتی (به‌همراه `install.sh`) |
    | `yourturn-X.Y.Z-linux-aarch64.tar.gz` | لینوکس ARM64 |
-   | `yourturn-X.Y.Z-linux-x86_64-headless.tar.gz` | سرور لینوکس، بدون GUI، کاملاً استاتیک |
+   | `yourturn-linux-amd64` | خط فرمان لینوکس x86_64: فایل اجرایی استاتیک، بدون GUI (نام فایل نسخه ندارد تا لینک `latest/download` ثابت بماند) |
+   | `yourturn-linux-arm64` | خط فرمان لینوکس ARM64 |
+   | `yourturn-linux-armv7` | خط فرمان لینوکس ARM 32 بیتی |
    | `yourturn-X.Y.Z-android-universal.apk` | اندروید 8.0 به بعد، همهٔ گوشی‌ها (اگر مطمئن نیستید این را نصب کنید) |
    | `yourturn-X.Y.Z-android-arm64-v8a.apk` | اندروید ARM 64 بیتی (بیشتر گوشی‌ها) |
    | `yourturn-X.Y.Z-android-armeabi-v7a.apk` | اندروید ARM 32 بیتی (گوشی‌های قدیمی‌تر) |
@@ -303,22 +326,22 @@ cargo clippy --all-targets --no-default-features -- -D warnings
 نسخهٔ اپ اندروید هم از `Cargo.toml` خوانده می‌شود. پس فقط همین یک جا را عوض کنید (نسخهٔ `android/native/Cargo.toml` را هم برای یکدستی هم‌زمان بالا ببرید).
 
 ```sh
-# ۱. نسخه را در Cargo.toml عوض کنید:  version = "0.3.0"
+# ۱. نسخه را در Cargo.toml عوض کنید:  version = "0.3.1"
 # ۲. تغییرات را در CHANGELOG.md بنویسید
 # ۳. مطمئن شوید همه چیز سالم است:
 cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 
 # ۴. commit، تگ و push
-git commit -am "Release v0.3.0"
-git tag v0.3.0
-git push origin main v0.3.0
+git commit -am "Release v0.3.1"
+git tag v0.3.1
+git push origin main v0.3.1
 ```
 
 ### روش ۲: از سایت گیت‌هاب
 
 1. وارد مخزن شوید و به **Releases ← Draft a new release** بروید.
-2. در **Choose a tag** یک تگ جدید مثل `v0.3.0` بنویسید و **Create new tag** را بزنید.
+2. در **Choose a tag** یک تگ جدید مثل `v0.3.1` بنویسید و **Create new tag** را بزنید.
 3. عنوان و توضیحات را بنویسید و **Publish release** را بزنید.
 4. چند دقیقه بعد فایل‌های همهٔ سیستم‌عامل‌ها خودکار به همان Release اضافه می‌شوند.
 
@@ -343,7 +366,7 @@ git push origin main v0.3.0
 | ویندوز: هشدار SmartScreen | روی **More info ← Run anyway** بزنید؛ فایل امضای دیجیتال تجاری ندارد. |
 | ویندوز: پیام فایروال | گزینهٔ **Allow access** را بزنید تا دستگاه‌های شبکه بتوانند وصل شوند. |
 | macOS: «cannot be opened» | روی `YourTURN.app` راست‌کلیک ← **Open** ← **Open**، یا: `xattr -dr com.apple.quarantine /Applications/YourTURN.app` |
-| لینوکس: پنجره باز نمی‌شود (مثلاً روی سرور بدون صفحه‌نمایش) | از `yourturn start` یا نسخهٔ headless استفاده کنید. |
+| لینوکس: پنجره باز نمی‌شود (مثلاً روی سرور بدون صفحه‌نمایش) | از `yourturn start` یا فایل خط فرمان (`yourturn-linux-amd64` و…) استفاده کنید. |
 | اندروید: «App not installed» هنگام آپدیت | APK جدید با کلید دیگری امضا شده. Secretهای امضا را تنظیم کنید (بخش ۳-ب) یا نسخهٔ قبلی را حذف و دوباره نصب کنید. |
 | اندروید: سرور بعد از مدتی در پس‌زمینه قطع می‌شود | در Settings دکمهٔ **Allow background use** را بزنید. بعضی گوشی‌ها (شیائومی، هواوی، سامسونگ) تنظیم «اجرای خودکار/مدیریت باتری» جدا هم دارند. |
 | اندروید: از اینترنت موبایل وصل نمی‌شود | اپراتورها معمولاً اتصال ورودی را می‌بندند (CGNAT). روی Wi-Fi استفاده کنید. |

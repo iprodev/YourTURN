@@ -1,7 +1,8 @@
 name: Release
 
-# Builds ready-to-run binaries for Windows, Linux, macOS and Android and
-# attaches them to the GitHub Release of the tag.
+# Builds ready-to-run binaries for Windows, Linux, macOS and Android (plus
+# static command-line executables for Linux servers) and attaches them to
+# the GitHub Release of the tag.
 #
 # Triggered by:
 #   * pushing a tag like v1.2.3            (git tag v1.2.3 && git push origin v1.2.3)
@@ -48,10 +49,6 @@ jobs:
           - name: linux-aarch64
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          - name: linux-x86_64-headless
-            os: ubuntu-22.04
-            target: x86_64-unknown-linux-musl
-            headless: true
           - name: macos-universal
             os: macos-latest
             target: universal
@@ -90,17 +87,10 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
-      - name: Install musl tools
-        if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-
       - name: Build
         if: matrix.target != 'universal'
         shell: bash
-        run: |
-          FEATURES=""
-          if [ "${{ matrix.headless }}" = "true" ]; then FEATURES="--no-default-features"; fi
-          cargo build --release --target ${{ matrix.target }} $FEATURES
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Build (macOS universal)
         if: matrix.target == 'universal'
@@ -150,10 +140,6 @@ jobs:
               cp "$BIN/yourturn" "$OUT/yourturn"
               (cd dist && ditto -c -k --keepParent "$NAME" "$NAME.zip")
               ;;
-            *-headless)
-              cp "$BIN/yourturn" "$OUT/yourturn"
-              (cd dist && tar -czf "$NAME.tar.gz" "$NAME")
-              ;;
             linux-*)
               cp "$BIN/yourturn" "$OUT/yourturn"
               cp packaging/linux/yourturn.desktop packaging/linux/install.sh "$OUT/"
@@ -170,6 +156,94 @@ jobs:
           path: |
             dist/*.zip
             dist/*.tar.gz
+          if-no-files-found: error
+
+  # The command-line program for Linux servers: one static executable per
+  # architecture (no GUI, no libraries needed), attached to the release as a
+  # plain file so it can be downloaded and run directly:
+  #   curl -LO https://github.com/<repo>/releases/latest/download/yourturn-linux-amd64
+  cli:
+    name: Build ${{ matrix.asset }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: yourturn-linux-amd64
+            target: x86_64-unknown-linux-musl
+          - asset: yourturn-linux-arm64
+            target: aarch64-unknown-linux-musl
+            emulator: qemu-aarch64-static
+          - asset: yourturn-linux-armv7
+            target: armv7-unknown-linux-musleabihf
+            emulator: qemu-arm-static
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG || github.ref }}
+
+      - name: Determine version
+        shell: bash
+        run: |
+          if [ -z "$TAG" ]; then exit 0; fi
+          VERSION="${TAG#v}"
+          CURRENT=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "$CURRENT" != "$VERSION" ]; then
+            perl -0pi -e "s/^version = \"[^\"]*\"/version = \"$VERSION\"/m" Cargo.toml
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.asset }}
+
+      # Zig is the C compiler and linker for the musl targets (the TLS
+      # library has C and assembly parts), so one runner builds every
+      # architecture.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install the cross compiler
+        run: pip install cargo-zigbuild==0.24.1 ziglang==0.17.1
+
+      - name: Build
+        run: cargo zigbuild --release --no-default-features --target ${{ matrix.target }}
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/yourturn"
+          file "$BIN"
+          file "$BIN" | grep -q "statically linked"
+          RUN=""
+          if [ -n "${{ matrix.emulator }}" ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q qemu-user-static
+            RUN="${{ matrix.emulator }}"
+          fi
+          $RUN "$BIN" --version
+          $RUN "$BIN" info --config "$RUNNER_TEMP/yourturn.toml" --format urls
+          # A real start: it must open its ports and stop cleanly.
+          $RUN "$BIN" start --config "$RUNNER_TEMP/yourturn.toml" --listen 127.0.0.1 --port 34780 > start.log 2>&1 &
+          sleep 5
+          kill -TERM $!
+          wait $! || true
+          cat start.log
+          grep -q "TURN server listening on 127.0.0.1:34780" start.log
+          grep -q "TURN server stopped" start.log
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/yourturn" "dist/${{ matrix.asset }}"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
           if-no-files-found: error
 
   android:
@@ -236,7 +310,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build, android]
+    needs: [build, cli, android]
     # Manual runs without a tag are test builds: keep the artifacts only.
     if: github.event_name == 'push' || inputs.tag != ''
     runs-on: ubuntu-latest
@@ -270,13 +344,23 @@ jobs:
           | macOS 11+ (Apple Silicon & Intel) | \`yourturn-${VERSION}-macos-universal.zip\` |
           | Linux desktop (x86_64) | \`yourturn-${VERSION}-linux-x86_64.tar.gz\` |
           | Linux desktop (ARM64) | \`yourturn-${VERSION}-linux-aarch64.tar.gz\` |
-          | Linux server, no GUI, static (x86_64) | \`yourturn-${VERSION}-linux-x86_64-headless.tar.gz\` |
+          | Linux command line, x86_64 (static, no GUI) | \`yourturn-linux-amd64\` |
+          | Linux command line, ARM64 (static, no GUI) | \`yourturn-linux-arm64\` |
+          | Linux command line, 32-bit ARMv7 (static, no GUI) | \`yourturn-linux-armv7\` |
           | Android 8.0+, any phone (pick this if unsure) | \`yourturn-${VERSION}-android-universal.apk\` |
           | Android, 64-bit ARM (most phones) | \`yourturn-${VERSION}-android-arm64-v8a.apk\` |
           | Android, 32-bit ARM (older phones) | \`yourturn-${VERSION}-android-armeabi-v7a.apk\` |
           | Android, x86_64 (emulators, Chromebooks) | \`yourturn-${VERSION}-android-x86_64.apk\` |
 
           Unzip and run — no installation or extra software needed. See the README for details.
+
+          On a Linux server, download the command-line program and run it:
+
+          \`\`\`sh
+          curl -Lo yourturn https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/yourturn-linux-amd64   # or -arm64, -armv7
+          chmod +x yourturn
+          ./yourturn start
+          \`\`\`
 
           EOF
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
