@@ -3067,6 +3067,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rlimit"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89be6f31978e7fb890f29af88b6040c1524cb9b254d20724190c2bb4d438d550"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4813,8 +4822,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "yourturn"
-version = "0.3.1"
+name = "your-turn"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4829,6 +4838,7 @@ dependencies = [
  "rand",
  "rcgen",
  "ring",
+ "rlimit",
  "serde",
  "serde_json",
  "stun",
@@ -4844,12 +4854,12 @@ dependencies = [
 
 [[package]]
 name = "yourturn-android"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "jni 0.21.1",
  "log",
  "serde_json",
- "yourturn",
+ "your-turn",
 ]
 
 [[package]]

@@ -5,7 +5,10 @@ use std::net::{IpAddr, SocketAddr};
 use serde_json::json;
 
 use crate::config::RuntimeConfig;
-use crate::net::{self, url_host, LocalAddress};
+use crate::net::{self, url_host, AddressBook, LocalAddress};
+
+/// Most addresses a yourfile.here setup link can carry.
+pub const MAX_LINK_URLS: usize = 4;
 
 /// Everything a WebRTC client needs to use the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +18,8 @@ pub struct ServerInfo {
     /// Address clients connect to and that relays are advertised on.
     pub relay_ip: IpAddr,
     pub relay_ip_auto: bool,
+    /// This device's addresses on other networks, served at the same time.
+    pub extra_ips: Vec<IpAddr>,
     pub username: String,
     pub password: String,
     pub realm: String,
@@ -35,6 +40,7 @@ impl ServerInfo {
             listen_addr,
             relay_ip: cfg.relay_ip,
             relay_ip_auto: cfg.relay_ip_auto,
+            extra_ips: cfg.extra_ips.clone(),
             username: cfg.username.clone(),
             password: cfg.password.clone(),
             realm: cfg.realm.clone(),
@@ -55,39 +61,97 @@ impl ServerInfo {
         self.listen_addr.port()
     }
 
+    /// The same server on other addresses: the device moved to another
+    /// network, or joined a second one.
+    pub fn with_addresses(&self, book: &AddressBook) -> Self {
+        Self {
+            relay_ip: book.primary,
+            extra_ips: book.extras.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// The same server for another of its users.
+    pub fn for_user(&self, username: &str, password: &str) -> Self {
+        Self {
+            username: username.to_owned(),
+            password: password.to_owned(),
+            ..self.clone()
+        }
+    }
+
+    /// Every announced address, the main one first.
+    pub fn addresses(&self) -> Vec<IpAddr> {
+        std::iter::once(self.relay_ip)
+            .chain(self.extra_ips.iter().copied())
+            .collect()
+    }
+
     /// `host:port` that clients connect to.
     pub fn address(&self) -> String {
-        format!("{}:{}", url_host(&self.relay_ip), self.port())
+        self.address_on(&self.relay_ip)
+    }
+
+    fn address_on(&self, ip: &IpAddr) -> String {
+        format!("{}:{}", url_host(ip), self.port())
     }
 
     /// TURN over UDP, the main URL.
     pub fn turn_url(&self) -> String {
-        format!("turn:{}?transport=udp", self.address())
+        self.udp_url(&self.relay_ip)
+    }
+
+    fn udp_url(&self, ip: &IpAddr) -> String {
+        format!("turn:{}?transport=udp", self.address_on(ip))
     }
 
     /// TURN over TCP, if it is on.
     pub fn turn_tcp_url(&self) -> Option<String> {
+        self.tcp_url(&self.relay_ip)
+    }
+
+    fn tcp_url(&self, ip: &IpAddr) -> Option<String> {
         self.tcp
-            .then(|| format!("turn:{}?transport=tcp", self.address()))
+            .then(|| format!("turn:{}?transport=tcp", self.address_on(ip)))
     }
 
     /// TURN over TLS, if it is on. Uses the domain (which the certificate
     /// must match) or else the relay IP.
     pub fn turns_url(&self) -> Option<String> {
+        self.tls_url(&self.relay_ip)
+    }
+
+    fn tls_url(&self, ip: &IpAddr) -> Option<String> {
         let port = self.tls_port?;
         let host = match &self.domain {
             Some(domain) => domain.clone(),
-            None => url_host(&self.relay_ip),
+            None => url_host(ip),
         };
         Some(format!("turns:{host}:{port}?transport=tcp"))
     }
 
-    /// Every TURN URL, UDP first.
+    /// Every TURN URL. The main address comes first with all its
+    /// transports (UDP, TCP, TLS); then the other addresses, UDP before
+    /// TCP before TLS. A client tries them all and uses what it reaches.
     pub fn turn_urls(&self) -> Vec<String> {
-        std::iter::once(self.turn_url())
+        let mut urls: Vec<String> = std::iter::once(self.turn_url())
             .chain(self.turn_tcp_url())
             .chain(self.turns_url())
-            .collect()
+            .collect();
+        urls.extend(self.extra_ips.iter().map(|ip| self.udp_url(ip)));
+        urls.extend(self.extra_ips.iter().filter_map(|ip| self.tcp_url(ip)));
+        if self.domain.is_none() {
+            urls.extend(self.extra_ips.iter().filter_map(|ip| self.tls_url(ip)));
+        }
+        urls
+    }
+
+    /// The URLs for a yourfile.here setup link, which carries at most
+    /// [`MAX_LINK_URLS`]: the first ones of [`ServerInfo::turn_urls`].
+    pub fn link_urls(&self) -> Vec<String> {
+        let mut urls = self.turn_urls();
+        urls.truncate(MAX_LINK_URLS);
+        urls
     }
 
     /// `UDP + TCP + TLS`: the transports clients can use.
@@ -106,16 +170,27 @@ impl ServerInfo {
         format!("stun:{}", self.address())
     }
 
+    /// The STUN URL of every announced address.
+    pub fn stun_urls(&self) -> Vec<String> {
+        self.addresses()
+            .iter()
+            .map(|ip| format!("stun:{}", self.address_on(ip)))
+            .collect()
+    }
+
     /// Value for `RTCConfiguration.iceServers`, pretty-printed JSON.
     pub fn ice_servers_json(&self) -> String {
-        let urls = self.turn_urls();
-        let turn_urls = if urls.len() == 1 {
-            json!(urls[0])
-        } else {
-            json!(urls)
+        // One URL is a plain string, several are a list.
+        let one_or_list = |urls: Vec<String>| {
+            if urls.len() == 1 {
+                json!(urls[0])
+            } else {
+                json!(urls)
+            }
         };
+        let turn_urls = one_or_list(self.turn_urls());
         let value = json!([
-            { "urls": self.stun_url() },
+            { "urls": one_or_list(self.stun_urls()) },
             {
                 "urls": turn_urls,
                 "username": self.username,
@@ -169,7 +244,11 @@ impl ServerInfo {
         row(
             &mut out,
             "Listening",
-            &format!("{} (UDP)", self.listen_addr),
+            &format!(
+                "{} ({})",
+                self.listen_addr,
+                if self.tcp { "UDP + TCP" } else { "UDP" }
+            ),
         );
         row(
             &mut out,
@@ -184,6 +263,17 @@ impl ServerInfo {
                 }
             ),
         );
+        if !self.extra_ips.is_empty() {
+            let ips: Vec<String> = self.extra_ips.iter().map(ToString::to_string).collect();
+            row(
+                &mut out,
+                "Also on",
+                &format!(
+                    "{} (each device is served on its own network)",
+                    ips.join(", ")
+                ),
+            );
+        }
         if let Some((min, max)) = self.relay_ports {
             row(&mut out, "Relay ports", &format!("{min}-{max} (UDP)"));
         }
@@ -285,6 +375,56 @@ mod tests {
     }
 
     #[test]
+    fn several_networks_at_once() {
+        let mut i = info("0.0.0.0");
+        i.extra_ips = vec!["192.168.43.1".parse().unwrap()];
+        assert_eq!(
+            i.turn_urls(),
+            [
+                "turn:192.168.1.5:3478?transport=udp",
+                "turn:192.168.1.5:3478?transport=tcp",
+                "turn:192.168.43.1:3478?transport=udp",
+                "turn:192.168.43.1:3478?transport=tcp",
+            ]
+        );
+        assert_eq!(i.link_urls(), i.turn_urls());
+        let v: serde_json::Value = serde_json::from_str(&i.ice_servers_json()).unwrap();
+        assert_eq!(v[0]["urls"].as_array().unwrap().len(), 2);
+        assert_eq!(v[1]["urls"].as_array().unwrap().len(), 4);
+        assert!(i.summary().contains("Also on"));
+
+        // A link carries four addresses: the main one keeps all its
+        // transports, the others get UDP first.
+        i.extra_ips.push("10.0.0.7".parse().unwrap());
+        i.tls_port = Some(5349);
+        assert_eq!(
+            i.link_urls(),
+            [
+                "turn:192.168.1.5:3478?transport=udp",
+                "turn:192.168.1.5:3478?transport=tcp",
+                "turns:192.168.1.5:5349?transport=tcp",
+                "turn:192.168.43.1:3478?transport=udp",
+            ]
+        );
+        assert_eq!(i.turn_urls().len(), 9);
+        // With a domain there is one TLS address, whatever the network.
+        i.domain = Some("turn.example.com".into());
+        assert_eq!(i.turn_urls().len(), 7);
+
+        // Moving to another network keeps everything else.
+        let moved = i.with_addresses(&AddressBook::fixed("172.16.0.9".parse().unwrap()));
+        assert_eq!(moved.turn_url(), "turn:172.16.0.9:3478?transport=udp");
+        assert!(moved.extra_ips.is_empty());
+        assert_eq!(moved.username, "u");
+        let bob = i.for_user("bob", "pw");
+        assert_eq!(
+            (bob.username.as_str(), bob.password.as_str()),
+            ("bob", "pw")
+        );
+        assert_eq!(bob.turn_urls(), i.turn_urls());
+    }
+
+    #[test]
     fn port_forwarding_hint() {
         let mut i = info("0.0.0.0");
         // A LAN address needs no forwarding.
@@ -298,6 +438,7 @@ mod tests {
             interface: "eth0".into(),
             ip: i.relay_ip,
             is_virtual: false,
+            prefix: 24,
         };
         assert!(i.port_forwarding_hint(&[own]).is_none());
         i.relay_ports = Some((49152, 49200));

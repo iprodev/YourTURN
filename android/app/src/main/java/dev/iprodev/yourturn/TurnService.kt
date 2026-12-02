@@ -27,7 +27,7 @@ import org.json.JSONObject
  * Foreground service that keeps the TURN server running while the app is in
  * the background or the screen is off. The server itself runs inside the
  * Rust engine, which also follows network changes (Wi-Fi, hotspot) and
- * restarts itself with the new address; this service keeps the process
+ * announces the new address without stopping; this service keeps the process
  * alive, holds CPU/Wi-Fi locks and shows the ongoing notification.
  */
 class TurnService : Service() {
@@ -87,8 +87,8 @@ class TurnService : Service() {
 
     /**
      * Updates the notification and reacts to the server stopping or failing.
-     * A restart after a network change goes from running to starting and back,
-     * never through stopped.
+     * A network change leaves the server running (it only announces another
+     * address), so it never looks stopped here.
      */
     private suspend fun watchStatus() {
         var seenRunning = false

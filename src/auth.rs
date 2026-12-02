@@ -12,6 +12,8 @@ use ring::hmac;
 use turn::auth::{generate_auth_key_algorithm, prepare_opaque_string, AuthHandler};
 use turn::Error;
 
+use crate::logging::{printable, Throttle};
+
 /// RFC 8489 password algorithms, in order of preference: SHA-256, then MD5.
 /// Browsers only speak the legacy MD5 scheme, which is what they get when
 /// they do not negotiate.
@@ -52,17 +54,34 @@ impl Authenticator {
             return match rest_expiry(username) {
                 Some(expiry) if expiry > unix_now() => Ok(rest_password(username, secret)),
                 Some(_) => {
-                    log::warn!("Rejected expired credentials \"{username}\" from {src_addr}");
+                    rejected("expired credentials", username, src_addr);
                     Err(Error::Other("expired credentials".into()))
                 }
                 None => {
-                    log::warn!("Rejected unknown user \"{username}\" from {src_addr}");
+                    rejected("unknown user", username, src_addr);
                     Err(Error::Other("unknown user".into()))
                 }
             };
         }
-        log::warn!("Rejected unknown user \"{username}\" from {src_addr}");
+        rejected("unknown user", username, src_addr);
         Err(Error::Other("unknown user".into()))
+    }
+}
+
+/// Logs a rejected login. The name is whatever the client sent, so it is
+/// escaped, and a client that keeps trying can't fill the log.
+fn rejected(what: &str, username: &str, src_addr: SocketAddr) {
+    static REJECTED: Throttle = Throttle::new(5, Duration::from_secs(60));
+    if let Some(more) = REJECTED.check() {
+        log::warn!(
+            "Rejected {what} \"{}\" from {src_addr}{}",
+            printable(username),
+            if more > 0 {
+                format!(" ({more} more rejected logins not shown)")
+            } else {
+                String::new()
+            }
+        );
     }
 }
 

@@ -1,12 +1,22 @@
-//! A tiny logger that keeps recent lines in memory (for the GUI) and can echo
-//! them to stderr (for the CLI). Messages from the protocol libraries are
-//! limited to warnings unless verbose mode is on.
+//! A tiny logger that keeps recent lines in memory (for the GUI), can echo
+//! them to stderr (for the CLI) and can write them to a file per day (for
+//! servers). Messages from the protocol libraries are limited to warnings
+//! unless verbose mode is on.
+//!
+//! Text that came from the network (a user name, a library's description of
+//! a malformed packet) can't forge log lines or steer a terminal: control
+//! characters are escaped. A flood of such messages can't fill the log
+//! either: see [`Throttle`].
 
 use std::collections::VecDeque;
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use chrono::NaiveDate;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 /// Maximum number of lines kept in memory.
@@ -54,6 +64,9 @@ struct Logger {
     echo: AtomicBool,
     verbose: AtomicBool,
     listener: Mutex<Option<Listener>>,
+    file: Mutex<Option<DailyFile>>,
+    /// Limits what the protocol libraries can write.
+    libraries: Throttle,
 }
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
@@ -68,7 +81,184 @@ fn logger() -> &'static Logger {
         echo: AtomicBool::new(false),
         verbose: AtomicBool::new(false),
         listener: Mutex::new(None),
+        file: Mutex::new(None),
+        libraries: Throttle::new(LIBRARY_BURST, LIBRARY_WINDOW),
     })
+}
+
+/// The protocol libraries report every packet they can't parse. Anyone can
+/// send such packets, so only this many of their messages are kept per
+/// [`LIBRARY_WINDOW`]; the next kept one says how many were left out.
+const LIBRARY_BURST: u32 = 5;
+const LIBRARY_WINDOW: Duration = Duration::from_secs(60);
+
+/// Longest message kept, in characters.
+const MAX_MESSAGE_CHARS: usize = 2000;
+/// Longest piece of network-supplied text shown inside a message.
+const MAX_PRINTABLE_CHARS: usize = 96;
+/// Daily log files older than this are deleted.
+pub const KEEP_LOG_DAYS: i64 = 14;
+
+/// Lets `burst` events through per `window` and counts the rest, so a
+/// repeated event (a rejected login, a refused connection) can be logged
+/// without letting whoever causes it fill the log.
+pub struct Throttle {
+    burst: u32,
+    window: Duration,
+    state: Mutex<ThrottleState>,
+}
+
+struct ThrottleState {
+    window_start: Option<Instant>,
+    used: u32,
+    skipped: u64,
+}
+
+impl Throttle {
+    pub const fn new(burst: u32, window: Duration) -> Self {
+        Self {
+            burst,
+            window,
+            state: Mutex::new(ThrottleState {
+                window_start: None,
+                used: 0,
+                skipped: 0,
+            }),
+        }
+    }
+
+    /// `Some(n)`: log this event; `n` earlier ones were left out since the
+    /// last logged one. `None`: leave it out.
+    pub fn check(&self) -> Option<u64> {
+        let mut state = lock(&self.state);
+        let now = Instant::now();
+        if state
+            .window_start
+            .is_none_or(|start| now.duration_since(start) >= self.window)
+        {
+            state.window_start = Some(now);
+            state.used = 0;
+        }
+        if state.used < self.burst {
+            state.used += 1;
+            Some(std::mem::take(&mut state.skipped))
+        } else {
+            state.skipped += 1;
+            None
+        }
+    }
+}
+
+/// Text from the network (a user name), made safe to show inside a log
+/// message: one line, no control characters, not too long.
+pub fn printable(text: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        if i == MAX_PRINTABLE_CHARS {
+            out.push('…');
+            break;
+        }
+        push_escaped(&mut out, c, false);
+    }
+    out
+}
+
+/// Whether `c` could change how other text is displayed: control
+/// characters and the Unicode direction overrides.
+fn is_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn push_escaped(out: &mut String, c: char, keep_newlines: bool) {
+    match c {
+        // A continuation line is indented, so it can't pass for a new entry.
+        '\n' if keep_newlines => out.push_str("\n    "),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push(' '),
+        c if is_unsafe(c) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+        c => out.push(c),
+    }
+}
+
+/// A whole message. Our own messages may have several lines; text from the
+/// libraries is kept on one.
+fn clean(message: &str, own: bool) -> String {
+    let message = message.trim_end_matches(['\n', '\r']);
+    let mut out = String::with_capacity(message.len());
+    for (i, c) in message.chars().enumerate() {
+        if i == MAX_MESSAGE_CHARS {
+            out.push('…');
+            break;
+        }
+        push_escaped(&mut out, c, own);
+    }
+    out
+}
+
+/// A log file per day: `yourturn-2026-12-02.log`.
+struct DailyFile {
+    dir: PathBuf,
+    day: NaiveDate,
+    file: File,
+}
+
+impl DailyFile {
+    fn open(dir: &Path, day: NaiveDate) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(log_file_name(day)))?;
+        remove_old_logs(dir, day);
+        Ok(Self {
+            dir: dir.to_owned(),
+            day,
+            file,
+        })
+    }
+
+    fn write(&mut self, now: &chrono::DateTime<chrono::Local>, line: &str) -> io::Result<()> {
+        let day = now.date_naive();
+        if day != self.day {
+            *self = Self::open(&self.dir, day)?;
+        }
+        writeln!(self.file, "{line}")
+    }
+}
+
+pub fn log_file_name(day: NaiveDate) -> String {
+    format!("yourturn-{}.log", day.format("%Y-%m-%d"))
+}
+
+/// Deletes daily log files older than [`KEEP_LOG_DAYS`]. Other files in the
+/// directory are left alone.
+fn remove_old_logs(dir: &Path, today: NaiveDate) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let day = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("yourturn-"))
+            .and_then(|n| n.strip_suffix(".log"))
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+        if day.is_some_and(|day| (today - day).num_days() > KEEP_LOG_DAYS) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Also writes every line to a file per day in `dir`; `None` stops that.
+pub fn set_log_dir(dir: Option<&Path>) -> io::Result<()> {
+    let file = match dir {
+        Some(dir) => Some(DailyFile::open(dir, chrono::Local::now().date_naive())?),
+        None => None,
+    };
+    *lock(&logger().file) = file;
+    Ok(())
 }
 
 /// Installs the logger (idempotent).
@@ -196,23 +386,45 @@ impl Log for Logger {
         if !self.enabled(record.metadata()) {
             return;
         }
+        let own = is_own_target(record.target());
+        let mut skipped = 0;
+        if !own && !self.verbose.load(Ordering::Relaxed) {
+            match self.libraries.check() {
+                Some(n) => skipped = n,
+                None => return,
+            }
+        }
         let now = chrono::Local::now();
-        let mut message = record.args().to_string();
-        if !is_own_target(record.target()) {
+        let mut message = clean(&record.args().to_string(), own);
+        if !own {
             let crate_name = record.target().split("::").next().unwrap_or_default();
             message = format!("[{crate_name}] {message}");
+            if skipped > 0 {
+                message.push_str(&format!(" (+{skipped} more library messages not shown)"));
+            }
         }
 
-        if self.echo.load(Ordering::Relaxed) {
-            let mut err = std::io::stderr().lock();
-            let _ = writeln!(
-                err,
+        let echo = self.echo.load(Ordering::Relaxed);
+        let mut file = lock(&self.file);
+        if echo || file.is_some() {
+            let line = format!(
                 "{} {:<5} {}",
                 now.format("%Y-%m-%d %H:%M:%S"),
                 record.level(),
                 message
             );
+            if echo {
+                let _ = writeln!(std::io::stderr().lock(), "{line}");
+            }
+            if let Some(sink) = file.as_mut() {
+                if let Err(e) = sink.write(&now, &line) {
+                    let dir = sink.dir.display().to_string();
+                    *file = None;
+                    eprintln!("Could not write the log file in {dir}: {e}. Log files are off.");
+                }
+            }
         }
+        drop(file);
 
         {
             let mut buffer = lock(&self.buffer);
@@ -242,6 +454,76 @@ impl Log for Logger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_text_cannot_forge_lines_or_steer_the_terminal() {
+        let name = "mallory\n12:00:00 INFO  New relay session\r\x1b[2J\u{202e}x\u{7}";
+        let shown = printable(name);
+        assert_eq!(
+            shown,
+            "mallory\\n12:00:00 INFO  New relay session\\r\\u{1b}[2J\\u{202e}x\\u{7}"
+        );
+        assert!(!shown.chars().any(is_unsafe));
+        // Ordinary text is left alone, in any script.
+        assert_eq!(printable("علی‌رضا 🙂 \"q\""), "علی‌رضا 🙂 \"q\"");
+        // Long names are cut.
+        let long = printable(&"x".repeat(5000));
+        assert_eq!(long.chars().count(), MAX_PRINTABLE_CHARS + 1);
+        assert!(long.ends_with('…'));
+
+        // A library's message stays on one line; ours may continue, indented.
+        assert_eq!(
+            clean("bad packet\nfrom \x1b[31mx", false),
+            "bad packet\\nfrom \\u{1b}[31mx"
+        );
+        assert_eq!(clean("first\nsecond\n", true), "first\n    second");
+        assert_eq!(
+            clean(&"y".repeat(9000), true).chars().count(),
+            MAX_MESSAGE_CHARS + 1
+        );
+    }
+
+    #[test]
+    fn a_flood_is_counted_instead_of_logged() {
+        let throttle = Throttle::new(3, Duration::from_millis(200));
+        let passed: Vec<_> = (0..10).map(|_| throttle.check()).collect();
+        assert_eq!(&passed[..3], [Some(0), Some(0), Some(0)]);
+        assert!(passed[3..].iter().all(Option::is_none));
+        std::thread::sleep(Duration::from_millis(250));
+        // The next one says what was left out.
+        assert_eq!(throttle.check(), Some(7));
+        assert_eq!(throttle.check(), Some(0));
+    }
+
+    #[test]
+    fn daily_files_are_written_and_old_ones_removed() {
+        let dir = std::env::temp_dir().join(format!("yourturn-logs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let today = chrono::Local::now().date_naive();
+        let old = dir.join(log_file_name(
+            today - chrono::Duration::days(KEEP_LOG_DAYS + 1),
+        ));
+        let recent = dir.join(log_file_name(today - chrono::Duration::days(KEEP_LOG_DAYS)));
+        let other = dir.join("notes.txt");
+        for file in [&old, &recent, &other] {
+            fs::write(file, "x").unwrap();
+        }
+
+        init(false, false);
+        set_log_dir(Some(&dir)).unwrap();
+        log::info!("written to the daily file");
+        set_log_dir(None).unwrap();
+        log::info!("not written any more");
+
+        let text = fs::read_to_string(dir.join(log_file_name(today))).unwrap();
+        assert!(text.contains("INFO  written to the daily file"), "{text}");
+        assert!(!text.contains("not written any more"));
+        assert!(!old.exists(), "older than {KEEP_LOG_DAYS} days");
+        assert!(recent.exists() && other.exists());
+        // A directory that can't be made is reported, not ignored.
+        assert!(set_log_dir(Some(&other.join("sub"))).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn buffers_lines_and_filters_libraries() {

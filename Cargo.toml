@@ -1,18 +1,33 @@
 [package]
-name = "yourturn"
-version = "0.3.1"
+# The crates.io name: `yourturn` there belongs to an unrelated project. The
+# library and the programs keep the name "yourturn" (see [lib] and [[bin]]).
+name = "your-turn"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Hemin Chawroka Yekshava"]
-description = "A standalone, zero-setup WebRTC TURN/STUN server with a one-click desktop GUI and a CLI."
+description = "YourTURN: a standalone, zero-setup WebRTC TURN/STUN server with a one-click desktop GUI and a CLI."
 license = "MIT"
 repository = "https://github.com/iprodev/YourTURN"
+homepage = "https://github.com/iprodev/YourTURN"
 readme = "README.md"
 build = "build.rs"
-exclude = ["/.github", "/docs/screenshots"]
+# Only what building the programs needs goes into the published crate.
+exclude = ["/.github", "/android", "/docs", "/packaging", "/Dockerfile", "/.dockerignore"]
 keywords = ["turn", "stun", "webrtc", "nat-traversal", "relay"]
 categories = ["network-programming", "command-line-utilities", "gui"]
-publish = false
+default-run = "yourturn"
+
+[lib]
+name = "yourturn"
+
+[[bin]]
+name = "yourturn"
+path = "src/main.rs"
+
+[[bin]]
+name = "yourturn-cli"
+path = "src/bin/yourturn-cli.rs"
 
 [workspace]
 # The Android app's native library (JNI bridge) lives in android/native.
@@ -26,11 +41,15 @@ gui = ["dep:eframe", "dep:tray-icon"]
 
 [dependencies]
 # TURN/STUN protocol implementation (pure Rust, part of the webrtc-rs project).
-turn = "0.17"
+# Pinned: sessions (src/relay.rs) rely on how this version uses its relay
+# sockets. Read that module's notes before moving to another version.
+turn = "=0.17.3"
 stun = "0.17"
 webrtc-util = { version = "0.17", default-features = false, features = ["conn", "vnet"] }
-# Needed to wrap the relay sockets, which count each session's traffic.
+# Needed to wrap the listening and relay sockets (see src/relay.rs).
 async-trait = "0.1"
+# Raises the open-file limit: every connection and session is one.
+rlimit = "0.12"
 # TURN over TLS (`turns:`), with the ring crypto provider (no C toolchain needed).
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 

@@ -199,7 +199,7 @@ pub fn link_for(info: &ServerInfo, app_url: &str, mode: RelayMode) -> Result<Str
     }
     build_link(
         app_url,
-        &info.turn_urls(),
+        &info.link_urls(),
         &info.username,
         &info.password,
         mode,

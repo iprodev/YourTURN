@@ -1,20 +1,20 @@
 //! Command-line interface.
 
 use std::io::{self, Write as _};
-use std::net::IpAddr;
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::config::{default_config_path, Config, RuntimeConfig};
+use crate::config::{default_config_path, Config, LanPeers, RuntimeConfig, User};
 use crate::controller::{NetworkFollower, NETWORK_CHECK_INTERVAL};
 use crate::info::ServerInfo;
-use crate::server::TurnServer;
+use crate::server::{format_bytes, format_duration, TurnServer};
 use crate::yourfile::{self, RelayMode};
-use crate::{auth, logging, net, APP_NAME, VERSION};
+use crate::{api, auth, logging, net, APP_NAME, VERSION};
 
 const EXAMPLES: &str = "\
 Examples:
@@ -28,6 +28,12 @@ Examples:
   yourturn start --tls-cert fullchain.pem --tls-key privkey.pem --domain turn.example.com
                                      Also offer TURN over TLS (turns:) on port 5349
   yourturn credentials --secret S --ttl 12h --user bob
+  yourturn start --user phone:pw1 --user laptop:pw2
+                                     A password of its own for each device
+  yourturn start --api 127.0.0.1:3480
+                                     Turn on the local API (sessions, /metrics)
+  yourturn sessions                  Who is using the running server
+  yourturn disconnect 3              End session number 3
 
 Every server option can also be set with an environment variable,
 e.g. YOURTURN_PORT=3479 or YOURTURN_PASSWORD=secret.";
@@ -67,6 +73,10 @@ pub enum Command {
     Config(ConfigArgs),
     /// Create time-limited credentials from a shared secret (TURN REST API)
     Credentials(CredentialArgs),
+    /// List the relay sessions of the running server (needs its API: --api)
+    Sessions(SessionsArgs),
+    /// End a relay session of the running server (needs its API: --api)
+    Disconnect(DisconnectArgs),
 }
 
 /// Options that override the saved settings for one run.
@@ -123,6 +133,46 @@ pub struct Overrides {
     /// Domain for turns: URLs; must match the certificate ("none" = relay IP)
     #[arg(long, value_name = "NAME", env = "YOURTURN_DOMAIN")]
     pub domain: Option<String>,
+
+    /// One more user with a password of its own; repeat for several. Replaces
+    /// the saved list ("none" empties it)
+    #[arg(
+        long = "user",
+        value_name = "NAME:PASSWORD",
+        env = "YOURTURN_USERS",
+        value_delimiter = ',',
+        hide_env_values = true
+    )]
+    pub users: Vec<String>,
+
+    /// May sessions relay to local-network addresses? auto = only when the
+    /// relay address itself is a local one [saved default: auto]
+    #[arg(
+        long,
+        value_enum,
+        hide_possible_values = true,
+        value_name = "auto|allow|deny",
+        env = "YOURTURN_LAN_PEERS"
+    )]
+    pub lan_peers: Option<LanPeers>,
+
+    /// Address of the local API: sessions, disconnect, Prometheus /metrics
+    /// ("off" turns it off)
+    #[arg(long, value_name = "IP:PORT|off", env = "YOURTURN_API")]
+    pub api: Option<String>,
+
+    /// Token for the API; required unless it listens on 127.0.0.1
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        env = "YOURTURN_API_TOKEN",
+        hide_env_values = true
+    )]
+    pub api_token: Option<String>,
+
+    /// Also write the log to a file per day in this directory ("none" = off)
+    #[arg(long, value_name = "DIR", env = "YOURTURN_LOG_DIR")]
+    pub log_dir: Option<String>,
 }
 
 /// `on`/`off` (also `yes`/`no`, `true`/`false`, `1`/`0`).
@@ -168,6 +218,10 @@ pub struct InfoArgs {
     /// Also print the link as a QR code (with --format yourfile)
     #[arg(long)]
     pub qr: bool,
+
+    /// Show the details for this user instead of the main one
+    #[arg(long = "for", value_name = "USER")]
+    pub for_user: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -219,6 +273,42 @@ pub struct CredentialArgs {
     pub json: bool,
 }
 
+/// Where the API of the running server is.
+#[derive(Args, Debug, Default)]
+pub struct ApiArgs {
+    /// Address of the server's API [default: api_listen in the settings file]
+    #[arg(long, value_name = "IP:PORT", env = "YOURTURN_API")]
+    pub api: Option<String>,
+
+    /// API token [default: api_token in the settings file]
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        env = "YOURTURN_API_TOKEN",
+        hide_env_values = true
+    )]
+    pub api_token: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SessionsArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+
+    /// Print the sessions as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DisconnectArgs {
+    /// Number of the session, as shown by `yourturn sessions`
+    pub id: u64,
+
+    #[command(flatten)]
+    pub api: ApiArgs,
+}
+
 /// Runs a CLI command. `config_path` comes from `--config`.
 pub fn run(command: Command, config_path: Option<PathBuf>) -> ExitCode {
     let verbose = matches!(&command, Command::Start(a) if a.verbose);
@@ -232,6 +322,8 @@ pub fn run(command: Command, config_path: Option<PathBuf>) -> ExitCode {
         Command::PublicIp => with_runtime(public_ip()),
         Command::Config(args) => config_cmd(config_path, args.action.unwrap_or(ConfigAction::Show)),
         Command::Credentials(args) => credentials(config_path, args),
+        Command::Sessions(args) => with_runtime(sessions(config_path, args)),
+        Command::Disconnect(args) => with_runtime(disconnect(config_path, args)),
     };
 
     match result {
@@ -331,7 +423,38 @@ impl Overrides {
         if let Some(v) = &self.domain {
             cfg.domain = none_to_empty(v);
         }
+        if !self.users.is_empty() {
+            cfg.users = self
+                .users
+                .iter()
+                .filter(|u| !none_to_empty(u).is_empty())
+                .map(|u| parse_user(u))
+                .collect::<anyhow::Result<_>>()?;
+        }
+        if let Some(v) = self.lan_peers {
+            cfg.lan_peers = v;
+        }
+        if let Some(v) = &self.api {
+            cfg.api_listen = none_to_empty(v);
+        }
+        if let Some(v) = &self.api_token {
+            cfg.api_token = none_to_empty(v);
+        }
+        if let Some(v) = &self.log_dir {
+            cfg.log_dir = none_to_empty(v);
+        }
         Ok(mode)
+    }
+}
+
+/// `NAME:PASSWORD`; the password may contain colons.
+fn parse_user(text: &str) -> anyhow::Result<User> {
+    match text.split_once(':') {
+        Some((name, password)) if !name.trim().is_empty() && !password.is_empty() => Ok(User {
+            name: name.trim().to_owned(),
+            password: password.to_owned(),
+        }),
+        _ => bail!("a user must look like NAME:PASSWORD"),
     }
 }
 
@@ -353,6 +476,10 @@ async fn resolve(cfg: &Config, mode: PublicIpMode) -> anyhow::Result<RuntimeConf
         log::info!("Detected public IP {ip}");
         runtime.relay_ip = ip;
         runtime.relay_ip_auto = true;
+        // One address for everybody: a router in between hides which
+        // network a client is on.
+        runtime.extra_ips.clear();
+        runtime.local_nets.clear();
     }
     Ok(runtime)
 }
@@ -370,12 +497,18 @@ async fn start(config_path: Option<PathBuf>, args: StartArgs) -> anyhow::Result<
             None => log::warn!("No settings file available; --save ignored."),
         }
     }
+    let log_dir = cfg.log_dir.trim();
+    if !log_dir.is_empty() {
+        logging::set_log_dir(Some(Path::new(log_dir)))
+            .with_context(|| format!("could not write log files in {log_dir}"))?;
+        log::info!("Writing the log to a file per day in {log_dir}");
+    }
     let mut runtime_cfg = resolve(&cfg, mode).await?;
 
-    let mut server = TurnServer::start(&runtime_cfg).await?;
-    print_started(&server);
+    let server = TurnServer::start(&runtime_cfg).await?;
+    print_details(&server, "TURN server is ON");
 
-    // An auto-detected LAN address follows the network (another Wi-Fi, a new
+    // Auto-detected LAN addresses follow the network (another Wi-Fi, a new
     // DHCP lease); a fixed or public address stays as it is.
     let follow = mode == PublicIpMode::FromConfig && runtime_cfg.relay_ip_auto;
     let mut follower = NetworkFollower::default();
@@ -388,21 +521,20 @@ async fn start(config_path: Option<PathBuf>, args: StartArgs) -> anyhow::Result<
             _ = &mut shutdown => break,
             _ = ticker.tick(), if follow => {
                 let ipv6 = runtime_cfg.listen_ip.is_ipv6();
-                let detected = tokio::task::spawn_blocking(move || net::detect_local_ip(ipv6))
+                let detected = tokio::task::spawn_blocking(move || net::address_book(ipv6))
                     .await
                     .ok()
                     .flatten();
-                let Some(new_ip) = follower.observe(runtime_cfg.relay_ip, detected) else {
+                let Some(book) = follower.observe(&runtime_cfg.address_book(), detected) else {
                     continue;
                 };
-                log::info!(
-                    "The network address changed from {} to {new_ip}; restarting the server",
-                    runtime_cfg.relay_ip
-                );
-                server.stop().await?;
-                runtime_cfg.relay_ip = new_ip;
-                server = TurnServer::start(&runtime_cfg).await?;
-                print_started(&server);
+                runtime_cfg.relay_ip = book.primary;
+                runtime_cfg.extra_ips.clone_from(&book.extras);
+                runtime_cfg.local_nets.clone_from(&book.locals);
+                // The server keeps running and announces the new addresses.
+                if server.set_addresses(book) {
+                    print_details(&server, "the network changed, new connection details");
+                }
             }
         }
     }
@@ -417,10 +549,10 @@ async fn start(config_path: Option<PathBuf>, args: StartArgs) -> anyhow::Result<
     }
 }
 
-/// Prints the connection details of a server that just started.
-fn print_started(server: &TurnServer) {
+/// Prints the connection details of a running server.
+fn print_details(server: &TurnServer, heading: &str) {
     let info = server.info();
-    println!("\n{APP_NAME} {VERSION} — TURN server is ON\n");
+    println!("\n{APP_NAME} {VERSION} — {heading}\n");
     print!("{}", info.summary());
     println!(
         "\niceServers for RTCPeerConnection:\n{}\n",
@@ -464,7 +596,17 @@ async fn info(config_path: Option<PathBuf>, args: InfoArgs) -> anyhow::Result<()
     }
     let (mut cfg, _) = load_config(config_path)?;
     let mode = args.overrides.apply(&mut cfg)?;
-    let info = ServerInfo::preview(&resolve(&cfg, mode).await?);
+    let mut info = ServerInfo::preview(&resolve(&cfg, mode).await?);
+    if let Some(name) = args.for_user.as_deref().map(str::trim) {
+        if name != info.username {
+            let user = cfg
+                .users
+                .iter()
+                .find(|u| u.name.trim() == name)
+                .ok_or_else(|| anyhow!("there is no user \"{name}\" in the settings"))?;
+            info = info.for_user(name, &user.password);
+        }
+    }
     match args.format {
         InfoFormat::Text => {
             println!("{}", info.summary());
@@ -616,6 +758,112 @@ fn credentials(config_path: Option<PathBuf>, args: CredentialArgs) -> anyhow::Re
     Ok(())
 }
 
+/// Where the API of the running server is, and its token: from the options,
+/// else from the settings file.
+fn api_target(
+    config_path: Option<PathBuf>,
+    args: &ApiArgs,
+) -> anyhow::Result<(SocketAddr, Option<String>)> {
+    let (cfg, _) = load_config(config_path)?;
+    let listen = args.api.as_deref().unwrap_or(&cfg.api_listen).trim();
+    if listen.is_empty() || listen == "off" || listen == "none" {
+        bail!(
+            "the API is off. Start the server with `yourturn start --api 127.0.0.1:3480`, \
+             or set api_listen in the settings file."
+        );
+    }
+    let mut addr: SocketAddr = listen
+        .parse()
+        .map_err(|_| anyhow!("API address \"{listen}\" must look like 127.0.0.1:3480"))?;
+    // "Every address" is where a server listens, not where to find it.
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            Ipv4Addr::LOCALHOST.into()
+        } else {
+            Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let token = args.api_token.as_deref().unwrap_or(&cfg.api_token).trim();
+    Ok((addr, (!token.is_empty()).then(|| token.to_owned())))
+}
+
+/// Asks the API, and turns its error answers into errors.
+async fn api_call(
+    config_path: Option<PathBuf>,
+    args: &ApiArgs,
+    method: &str,
+    path: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let (addr, token) = api_target(config_path, args)?;
+    let (code, body) = api::request(addr, token.as_deref(), method, path).await?;
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|_| anyhow!("{addr} did not answer like the YourTURN API"))?;
+    if code != 200 {
+        bail!(
+            "{}",
+            value["error"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("the API answered with status {code}"))
+        );
+    }
+    Ok(value)
+}
+
+async fn sessions(config_path: Option<PathBuf>, args: SessionsArgs) -> anyhow::Result<()> {
+    let list = api_call(config_path.clone(), &args.api, "GET", "/sessions").await?;
+    if args.json {
+        println!("{list:#}");
+        return Ok(());
+    }
+    let status = api_call(config_path, &args.api, "GET", "/status").await?;
+    let number = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
+    println!(
+        "{APP_NAME} {} · up {} · {} open, {} since start · {} relayed\n",
+        status["version"].as_str().unwrap_or("?"),
+        format_duration(Duration::from_secs(number(&status["uptime_seconds"]))),
+        number(&status["sessions"]),
+        number(&status["sessions_total"]),
+        format_bytes(number(&status["relayed_bytes"])),
+    );
+    let list = list.as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!("No open sessions.");
+        return Ok(());
+    }
+    println!(
+        "  {:<5} {:<16} {:<5} {:<24} {:<24} {:<11} {:<10} RECEIVED",
+        "#", "USER", "VIA", "DEVICE", "RELAY", "TIME", "SENT"
+    );
+    for s in &list {
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or("?").to_owned();
+        println!(
+            "  {:<5} {:<16} {:<5} {:<24} {:<24} {:<11} {:<10} {}",
+            number(&s["id"]),
+            logging::printable(s["user"].as_str().unwrap_or("…")),
+            text(&s["transport"]).to_uppercase(),
+            text(&s["client"]),
+            text(&s["relay"]),
+            format_duration(Duration::from_secs(number(&s["seconds"]))),
+            format_bytes(number(&s["sent_bytes"])),
+            format_bytes(number(&s["received_bytes"])),
+        );
+    }
+    println!("\nEnd one with `yourturn disconnect <#>`.");
+    Ok(())
+}
+
+async fn disconnect(config_path: Option<PathBuf>, args: DisconnectArgs) -> anyhow::Result<()> {
+    let path = format!("/sessions/{}/disconnect", args.id);
+    api_call(config_path, &args.api, "POST", &path).await?;
+    println!(
+        "Session {} ended. Its device can connect again; to keep it out, remove its user \
+         or change the password.",
+        args.id
+    );
+    Ok(())
+}
+
 /// Parses `49152-65535`, `any`, `0`.
 pub fn parse_port_range(text: &str) -> anyhow::Result<(u16, u16)> {
     let text = text.trim();
@@ -709,9 +957,22 @@ mod tests {
             tls_key: Some("/etc/ssl/privkey.pem".into()),
             tls_port: Some(443),
             domain: Some("turn.example.com".into()),
+            users: vec!["phone:pw:1".into(), " laptop :pw2".into()],
+            lan_peers: Some(LanPeers::Deny),
+            api: Some("127.0.0.1:3480".into()),
+            log_dir: Some("/var/log/yourturn".into()),
             ..Overrides::default()
         };
         assert_eq!(o.apply(&mut cfg).unwrap(), PublicIpMode::DetectPublic);
+        assert_eq!(cfg.users.len(), 2);
+        assert_eq!(
+            (cfg.users[0].name.as_str(), cfg.users[0].password.as_str()),
+            ("phone", "pw:1")
+        );
+        assert_eq!(cfg.users[1].name, "laptop");
+        assert_eq!(cfg.lan_peers, LanPeers::Deny);
+        assert_eq!(cfg.api_listen, "127.0.0.1:3480");
+        assert_eq!(cfg.log_dir, "/var/log/yourturn");
         assert_eq!(cfg.port, 5000);
         assert_eq!((cfg.relay_port_min, cfg.relay_port_max), (50000, 50100));
         assert!(cfg.shared_secret.is_empty());
@@ -727,7 +988,23 @@ mod tests {
         };
         off.apply(&mut cfg).unwrap();
         assert!(!cfg.tls_enabled());
+        assert_eq!(cfg.users.len(), 2, "untouched without --user");
         assert!(parse_on_off("maybe").is_err());
+
+        // "none" empties the user list and turns the API off.
+        let none = Overrides {
+            users: vec!["none".into()],
+            api: Some("off".into()),
+            ..Overrides::default()
+        };
+        none.apply(&mut cfg).unwrap();
+        assert!(cfg.users.is_empty());
+        assert!(cfg.api_listen.is_empty());
+        let bad = Overrides {
+            users: vec!["nopassword".into()],
+            ..Overrides::default()
+        };
+        assert!(bad.apply(&mut cfg).is_err());
     }
 
     #[test]
@@ -741,6 +1018,34 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert!(Cli::try_parse_from(["yourturn"]).unwrap().command.is_none());
+
+        let cli = Cli::try_parse_from([
+            "yourturn",
+            "start",
+            "--user",
+            "a:1",
+            "--user",
+            "b:2,c:3",
+            "--lan-peers",
+            "allow",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Start(a)) => {
+                assert_eq!(a.overrides.users, ["a:1", "b:2", "c:3"]);
+                assert_eq!(a.overrides.lan_peers, Some(LanPeers::Allow));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["yourturn", "disconnect", "7", "--api", "127.0.0.1:1"]);
+        match cli.unwrap().command {
+            Some(Command::Disconnect(a)) => {
+                assert_eq!(a.id, 7);
+                assert_eq!(a.api.api.as_deref(), Some("127.0.0.1:1"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["yourturn", "sessions", "--json"]).is_ok());
 
         let cli = Cli::try_parse_from([
             "yourturn",

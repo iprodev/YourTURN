@@ -120,6 +120,10 @@ fn contents(app: &mut App, ui: &mut Ui, info: &ServerInfo) {
     );
     ui.add_space(12.0);
 
+    // With several users, the link is for one of them.
+    let info = link_user(app, ui, info);
+    let info = &info;
+
     let mode = app.config.yourfile_mode;
     match yourfile::link_for(info, &app.config.yourfile_url, mode) {
         Ok(link) => {
@@ -141,6 +145,52 @@ fn contents(app: &mut App, ui: &mut Ui, info: &ServerInfo) {
         Err(e) => {
             ui.label(RichText::new(e.to_string()).color(p.danger));
         }
+    }
+}
+
+/// Lets the user pick whose name and password go into the link, and
+/// returns the server details for that user.
+fn link_user(app: &mut App, ui: &mut Ui, info: &ServerInfo) -> ServerInfo {
+    let p = app.palette;
+    if app.config.users.is_empty() {
+        return info.clone();
+    }
+    let known = |name: &str| app.config.users.iter().any(|u| u.name.trim() == name);
+    if app.link_user.as_deref().is_some_and(|name| !known(name)) {
+        app.link_user = None;
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Link for").font(regular(13.0)).color(p.muted));
+        let current = app
+            .link_user
+            .clone()
+            .unwrap_or_else(|| info.username.clone());
+        egui::ComboBox::from_id_salt("link_user")
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut app.link_user, None, &info.username);
+                for user in &app.config.users {
+                    let name = user.name.trim().to_owned();
+                    ui.selectable_value(&mut app.link_user, Some(name.clone()), name);
+                }
+            });
+    });
+    ui.label(
+        RichText::new(
+            "Give each device the link of its own user: removing that user in Settings \
+             then takes the relay away from that device only.",
+        )
+        .font(regular(12.0))
+        .color(p.muted),
+    );
+    ui.add_space(10.0);
+    let selected = app
+        .link_user
+        .as_deref()
+        .and_then(|name| app.config.users.iter().find(|u| u.name.trim() == name));
+    match selected {
+        Some(user) => info.for_user(user.name.trim(), &user.password),
+        None => info.clone(),
     }
 }
 

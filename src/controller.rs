@@ -4,11 +4,11 @@
 //! clicks can never overlap: a stop always finishes (and frees the port)
 //! before the next start begins. The UI thread never blocks.
 //!
-//! The same task follows the network: when the server announces an
-//! auto-detected address and that address changes (another Wi-Fi, a new
-//! DHCP lease, the hotspot turned on), it restarts the server with the new
-//! one. Doing that here, in order with the user's own commands, means a
-//! restart can never be cut short half-way.
+//! The same task follows the network: when the server announces
+//! auto-detected addresses and they change (another Wi-Fi, a new DHCP
+//! lease, the hotspot turned on), the running server is told, and announces
+//! the new ones from then on. Nothing restarts, so sessions on a network
+//! that is still there go on.
 
 use std::net::IpAddr;
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::RuntimeConfig;
 use crate::info::ServerInfo;
+use crate::net::AddressBook;
 use crate::server::{Stats, StatsHandle, TurnServer};
 
 /// What the server is doing right now.
@@ -61,38 +62,43 @@ enum Command {
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
-/// Finds the address to announce (`ipv6 -> address`), normally
-/// [`crate::net::detect_local_ip`].
-pub type Detector = fn(bool) -> Option<IpAddr>;
+/// Finds the addresses to announce (`ipv6 -> addresses`), normally
+/// [`crate::net::address_book`].
+pub type Detector = fn(bool) -> Option<AddressBook>;
 
-/// How often a running server checks whether its address changed.
+/// How often a running server checks whether its addresses changed.
 pub const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
-/// Decides when an auto-detected relay address should follow the network.
+/// Decides when auto-detected addresses should follow the network.
 ///
-/// A new address has to be seen on two checks in a row, so a network that is
-/// still settling (Wi-Fi switching, DHCP renewing) causes one restart, not
-/// several.
+/// A change has to be seen on two checks in a row, so a network that is
+/// still settling (Wi-Fi switching, DHCP renewing) is followed once, not
+/// several times.
 #[derive(Debug, Default)]
 pub struct NetworkFollower {
-    pending: Option<IpAddr>,
+    pending: Option<AddressBook>,
 }
 
 impl NetworkFollower {
-    /// `current` is the address in use, `detected` the one detection finds
-    /// now. Returns the address to switch to, once it is confirmed.
-    pub fn observe(&mut self, current: IpAddr, detected: Option<IpAddr>) -> Option<IpAddr> {
+    /// `current` are the addresses in use, `detected` the ones detection
+    /// finds now. Returns the addresses to switch to, once confirmed.
+    pub fn observe(
+        &mut self,
+        current: &AddressBook,
+        detected: Option<AddressBook>,
+    ) -> Option<AddressBook> {
         match detected {
-            Some(ip) if ip != current => {
-                if self.pending == Some(ip) {
+            Some(book) if book != *current => {
+                if self.pending.as_ref() == Some(&book) {
                     self.pending = None;
-                    Some(ip)
+                    Some(book)
                 } else {
-                    self.pending = Some(ip);
+                    self.pending = Some(book);
                     None
                 }
             }
-            // Same address, or none at all (offline for a moment): keep it.
+            // The same addresses, or none at all (offline for a moment):
+            // keep them.
             _ => {
                 self.pending = None;
                 None
@@ -125,7 +131,7 @@ impl Controller {
     /// `notify` is called (from a background thread) whenever the status
     /// changes; a GUI uses it to request a repaint.
     pub fn new(notify: impl Fn() + Send + Sync + 'static) -> std::io::Result<Self> {
-        Self::with_detector(notify, crate::net::detect_local_ip, NETWORK_CHECK_INTERVAL)
+        Self::with_detector(notify, crate::net::address_book, NETWORK_CHECK_INTERVAL)
     }
 
     /// Like [`Controller::new`], with a custom address detector and check
@@ -219,18 +225,30 @@ impl Drop for Controller {
 struct Running {
     server: TurnServer,
     cfg: RuntimeConfig,
+    since: Instant,
+}
+
+impl Running {
+    fn status(&self) -> Status {
+        Status::Running {
+            info: self.server.info(),
+            since: self.since,
+            stats: self.server.stats_handle(),
+        }
+    }
 }
 
 /// Starts a server and publishes the outcome.
 async fn start(cfg: RuntimeConfig, shared: &Shared) -> Option<Running> {
     match TurnServer::start(&cfg).await {
         Ok(server) => {
-            shared.set(Status::Running {
-                info: server.info(),
+            let running = Running {
+                server,
+                cfg,
                 since: Instant::now(),
-                stats: server.stats_handle(),
-            });
-            Some(Running { server, cfg })
+            };
+            shared.set(running.status());
+            Some(running)
         }
         Err(e) => {
             let message = format!("{e:#}");
@@ -277,30 +295,24 @@ async fn worker(
                     shared.set(Status::Stopped);
                 }
             },
-            // Only ticks while a server with an auto-detected address runs.
+            // Only ticks while a server with auto-detected addresses runs.
             _ = ticker.tick(), if following => {
-                let Some(r) = running.as_ref() else { continue };
+                let Some(r) = running.as_mut() else { continue };
                 let ipv6 = r.cfg.listen_ip.is_ipv6();
                 let detected = tokio::task::spawn_blocking(move || detect(ipv6))
                     .await
                     .ok()
                     .flatten();
-                let Some(new_ip) = follower.observe(r.cfg.relay_ip, detected) else {
+                let Some(book) = follower.observe(&r.cfg.address_book(), detected) else {
                     continue;
                 };
-                let Some(Running { server, mut cfg }) = running.take() else { continue };
-                log::info!(
-                    "The network address changed from {} to {new_ip}; restarting the server",
-                    cfg.relay_ip
-                );
-                // Straight from running to starting: a UI never sees "stopped"
-                // in between, so it does not think the user turned it off.
-                shared.set(Status::Starting);
-                if let Err(e) = server.stop().await {
-                    log::error!("{e:#}");
+                r.cfg.relay_ip = book.primary;
+                r.cfg.extra_ips.clone_from(&book.extras);
+                r.cfg.local_nets.clone_from(&book.locals);
+                // The server keeps running; a UI shows the new addresses.
+                if r.server.set_addresses(book) {
+                    shared.set(r.status());
                 }
-                cfg.relay_ip = new_ip;
-                running = start(cfg, &shared).await;
             }
         }
     }
@@ -316,24 +328,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn follower_waits_for_a_stable_new_address() {
-        let a: IpAddr = "192.168.1.5".parse().unwrap();
-        let b: IpAddr = "10.0.0.9".parse().unwrap();
-        let c: IpAddr = "172.16.0.3".parse().unwrap();
+    fn follower_waits_for_a_stable_change() {
+        let book = |ip: &str| AddressBook::fixed(ip.parse().unwrap());
+        let (a, b, c) = (book("192.168.1.5"), book("10.0.0.9"), book("172.16.0.3"));
         let mut f = NetworkFollower::default();
-        assert_eq!(f.observe(a, Some(a)), None);
+        assert_eq!(f.observe(&a, Some(a.clone())), None);
         // Seen once: wait.
-        assert_eq!(f.observe(a, Some(b)), None);
+        assert_eq!(f.observe(&a, Some(b.clone())), None);
         // Seen again: switch.
-        assert_eq!(f.observe(a, Some(b)), Some(b));
+        assert_eq!(f.observe(&a, Some(b.clone())), Some(b.clone()));
         // A flapping network never switches.
-        assert_eq!(f.observe(b, Some(c)), None);
-        assert_eq!(f.observe(b, Some(a)), None);
-        assert_eq!(f.observe(b, Some(c)), None);
+        assert_eq!(f.observe(&b, Some(c.clone())), None);
+        assert_eq!(f.observe(&b, Some(a.clone())), None);
+        assert_eq!(f.observe(&b, Some(c.clone())), None);
         // Offline for a moment: keep the address.
-        assert_eq!(f.observe(b, None), None);
-        assert_eq!(f.observe(b, Some(c)), None);
-        assert_eq!(f.observe(b, None), None);
-        assert_eq!(f.observe(b, Some(c)), None);
+        assert_eq!(f.observe(&b, None), None);
+        assert_eq!(f.observe(&b, Some(c.clone())), None);
+        assert_eq!(f.observe(&b, None), None);
+        assert_eq!(f.observe(&b, Some(c.clone())), None);
+        // A second network joining is a change like any other.
+        let mut both = b.clone();
+        both.extras.push("192.168.43.1".parse().unwrap());
+        assert_eq!(f.observe(&b, Some(both.clone())), None);
+        assert_eq!(f.observe(&b, Some(both.clone())), Some(both));
     }
 }

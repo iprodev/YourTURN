@@ -17,6 +17,8 @@ pub struct LocalAddress {
     /// A VPN tunnel or another virtual interface (containers, virtual
     /// machines). Other devices on the LAN usually can't reach it.
     pub is_virtual: bool,
+    /// Length of the network prefix (24 for a 255.255.255.0 netmask).
+    pub prefix: u8,
 }
 
 impl LocalAddress {
@@ -24,6 +26,128 @@ impl LocalAddress {
     pub fn is_private(&self) -> bool {
         is_private(&self.ip)
     }
+
+    /// Whether `ip` is on this address's network. Point-to-point addresses
+    /// (a /32 or /128 prefix) have no network.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let bits = match self.ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        self.ip.is_ipv4() == ip.is_ipv4()
+            && (1..bits).contains(&self.prefix)
+            && common_prefix(self.ip, ip) >= u32::from(self.prefix)
+    }
+}
+
+/// Number of leading bits two addresses share (0 for different families).
+fn common_prefix(a: IpAddr, b: IpAddr) -> u32 {
+    match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros(),
+        (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros(),
+        _ => 0,
+    }
+}
+
+/// Most addresses a server announces at once (connection links carry at
+/// most four URLs).
+pub const MAX_ANNOUNCED: usize = 3;
+
+/// The addresses a server with an automatic address is reachable at.
+///
+/// A device is often on several networks at once (Wi-Fi and Ethernet, or a
+/// phone's Wi-Fi and its own hotspot). Each client gets a relay on the
+/// address of the network it is on, so all of them are served at the same
+/// time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressBook {
+    /// The main address: first in every list.
+    pub primary: IpAddr,
+    /// Addresses on other networks, announced next to the main one.
+    pub extras: Vec<IpAddr>,
+    /// Every local address, to find the network a client is on.
+    pub locals: Vec<LocalAddress>,
+}
+
+impl AddressBook {
+    /// One address for everybody (a public IP, a chosen listen address).
+    pub fn fixed(ip: IpAddr) -> Self {
+        Self {
+            primary: ip,
+            extras: Vec::new(),
+            locals: Vec::new(),
+        }
+    }
+
+    /// The main address and the other announced ones, from `locals`:
+    /// real network cards only, no mobile-data interfaces.
+    pub fn new(primary: IpAddr, locals: Vec<LocalAddress>) -> Self {
+        let extras = locals
+            .iter()
+            .filter(|a| {
+                a.ip != primary
+                    && a.ip.is_ipv4() == primary.is_ipv4()
+                    && !a.is_virtual
+                    && !is_cellular_interface(&a.interface)
+            })
+            .map(|a| a.ip)
+            .take(MAX_ANNOUNCED - 1)
+            .collect();
+        Self {
+            primary,
+            extras,
+            locals,
+        }
+    }
+
+    /// Announced addresses, the main one first.
+    pub fn announced(&self) -> Vec<IpAddr> {
+        std::iter::once(self.primary)
+            .chain(self.extras.iter().copied())
+            .collect()
+    }
+
+    /// The relay address for a client: the local address it connected to
+    /// (`dialed`, known for TCP), else the address of the network the
+    /// client is on, else the main address.
+    pub fn select(&self, client: IpAddr, dialed: Option<IpAddr>) -> IpAddr {
+        let client = client.to_canonical();
+        // Relay sockets are of the main address's family.
+        let usable = || {
+            self.locals
+                .iter()
+                .filter(|a| a.ip.is_ipv4() == self.primary.is_ipv4())
+        };
+        if let Some(dialed) = dialed.map(|d| d.to_canonical()) {
+            if usable().any(|a| a.ip == dialed) {
+                return dialed;
+            }
+        }
+        if let Some(local) = usable().find(|a| a.contains(client)) {
+            return local.ip;
+        }
+        // Tunnels have no network prefix: take the closest tunnel address.
+        usable()
+            .filter(|a| a.is_virtual)
+            .map(|a| (common_prefix(a.ip, client), a.ip))
+            .filter(|(bits, _)| *bits >= 16)
+            .max_by_key(|(bits, _)| *bits)
+            .map_or(self.primary, |(_, ip)| ip)
+    }
+}
+
+/// Detects the address book of this device, or `None` when it has no
+/// usable address.
+pub fn address_book(ipv6: bool) -> Option<AddressBook> {
+    detect_local_ip(ipv6).map(|primary| AddressBook::new(primary, local_addresses()))
+}
+
+/// Mobile-data interfaces: other devices can't reach their addresses.
+pub fn is_cellular_interface(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["rmnet", "ccmni", "pdp", "wwan", "seth", "clat", "v4-rmnet"]
+        .iter()
+        .any(|p| name.starts_with(p))
 }
 
 /// Lists usable local addresses: IPv4 first, real network cards before VPNs
@@ -49,6 +173,10 @@ pub fn local_addresses() -> Vec<LocalAddress> {
         .map(|i| LocalAddress {
             ip: i.ip(),
             is_virtual: i.is_p2p || is_virtual_interface(&i.name),
+            prefix: match &i.addr {
+                if_addrs::IfAddr::V4(a) => a.prefixlen,
+                if_addrs::IfAddr::V6(a) => a.prefixlen,
+            },
             interface: i.name,
         })
         .collect();
@@ -115,7 +243,24 @@ pub fn is_virtual_interface(name: &str) -> bool {
         "pangp",
         "tunnel",
         "pseudo",
+        "_tun",
+        "-tun",
+        "singbox",
+        "sing-box",
+        "mihomo",
+        "clash",
+        "hiddify",
+        "nekoray",
+        "nekobox",
+        "v2ray",
+        "xray",
+        "netbird",
+        "outline",
     ];
+    // Clash Meta names its adapter just "Meta".
+    if name.eq_ignore_ascii_case("meta") {
+        return true;
+    }
     let name = name.to_ascii_lowercase();
     PREFIXES.iter().any(|p| name.starts_with(p)) || WORDS.iter().any(|w| name.contains(w))
 }
@@ -331,6 +476,69 @@ mod tests {
             interface: interface.into(),
             ip: ip.parse().unwrap(),
             is_virtual: is_virtual_interface(interface),
+            prefix: if is_virtual_interface(interface) {
+                32
+            } else {
+                24
+            },
+        }
+    }
+
+    #[test]
+    fn every_network_gets_its_own_relay_address() {
+        let book = AddressBook::new(
+            ip("192.168.43.1"),
+            vec![
+                addr("wlan0", "192.168.1.23"),
+                addr("ap0", "192.168.43.1"),
+                addr("rmnet_data0", "10.44.0.7"),
+                addr("tun0", "10.8.0.2"),
+            ],
+        );
+        // The hotspot is the main address; Wi-Fi is announced next to it,
+        // mobile data and the VPN are not.
+        assert_eq!(book.announced(), [ip("192.168.43.1"), ip("192.168.1.23")]);
+        // A client gets the address of the network it is on.
+        assert_eq!(book.select(ip("192.168.43.77"), None), ip("192.168.43.1"));
+        assert_eq!(book.select(ip("192.168.1.50"), None), ip("192.168.1.23"));
+        // Over the VPN: the tunnel's own address.
+        assert_eq!(book.select(ip("10.8.0.9"), None), ip("10.8.0.2"));
+        // Unknown networks get the main address.
+        assert_eq!(book.select(ip("203.0.113.5"), None), ip("192.168.43.1"));
+        // TCP knows exactly which address was dialed.
+        assert_eq!(
+            book.select(ip("203.0.113.5"), Some(ip("192.168.1.23"))),
+            ip("192.168.1.23")
+        );
+        assert_eq!(
+            book.select(ip("192.168.1.50"), Some(ip("127.0.0.1"))),
+            ip("192.168.1.23")
+        );
+        // A fixed address is the same for everybody.
+        let fixed = AddressBook::fixed(ip("203.0.113.9"));
+        assert_eq!(
+            fixed.select(ip("192.168.1.50"), Some(ip("192.168.1.23"))),
+            ip("203.0.113.9")
+        );
+        assert_eq!(fixed.announced(), [ip("203.0.113.9")]);
+    }
+
+    #[test]
+    fn recognizes_proxy_client_tunnels_on_windows() {
+        for name in [
+            "singbox_tun",
+            "sing-tun",
+            "Meta",
+            "Mihomo",
+            "hiddify-tun",
+            "nekoray-tun",
+            "Clash",
+            "v2rayN",
+        ] {
+            assert!(is_virtual_interface(name), "{name}");
+        }
+        for name in ["Wi-Fi", "Ethernet", "Metal LAN", "eth0"] {
+            assert!(!is_virtual_interface(name), "{name}");
         }
     }
 

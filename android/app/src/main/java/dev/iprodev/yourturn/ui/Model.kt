@@ -88,6 +88,8 @@ data class InfoUi(
     val transports: String = "UDP",
     /** Port-forwarding advice when the server is probably behind a router. */
     val warning: String? = null,
+    /** This device's addresses on other networks, served at the same time. */
+    val alsoOn: String? = null,
 ) {
     companion object {
         fun fromJson(o: JSONObject) = InfoUi(
@@ -105,6 +107,7 @@ data class InfoUi(
             turnsUrl = o.optStringOrNull("turnsUrl"),
             transports = o.optString("transports", "UDP"),
             warning = o.optStringOrNull("warning"),
+            alsoOn = o.optStringOrNull("alsoOn"),
         )
     }
 }

@@ -12,9 +12,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use turn::client::{Client, ClientConfig};
 use webrtc_util::Conn;
 use yourturn::auth::generate_rest_credentials;
-use yourturn::config::RuntimeConfig;
-use yourturn::config::TlsSettings;
+use yourturn::config::{ApiSettings, LanPeers, RuntimeConfig, TlsSettings};
 use yourturn::controller::{Controller, Status};
+use yourturn::net::{AddressBook, LocalAddress};
 use yourturn::stream::{frame_for_stream, read_frame};
 use yourturn::TurnServer;
 
@@ -34,8 +34,13 @@ fn config(port: u16) -> RuntimeConfig {
         port,
         relay_ip: LOCALHOST,
         relay_ip_auto: false,
+        extra_ips: Vec::new(),
+        local_nets: Vec::new(),
         username: "alice".into(),
         password: "wonderland".into(),
+        users: Vec::new(),
+        lan_peers: LanPeers::Auto,
+        api: None,
         realm: "yourturn".into(),
         relay_ports: None,
         shared_secret: None,
@@ -372,14 +377,14 @@ fn controller_survives_rapid_toggling() {
 /// The address the fake detector reports, as a `u32`.
 static FAKE_LAN_IP: AtomicU32 = AtomicU32::new(0x7f00_0001);
 
-fn fake_detect(_ipv6: bool) -> Option<IpAddr> {
-    Some(IpAddr::V4(Ipv4Addr::from(
+fn fake_detect(_ipv6: bool) -> Option<AddressBook> {
+    Some(AddressBook::fixed(IpAddr::V4(Ipv4Addr::from(
         FAKE_LAN_IP.load(Ordering::SeqCst),
-    )))
+    ))))
 }
 
-/// When the auto-detected address changes, the server restarts with the new
-/// one by itself, without ever reporting "stopped" in between.
+/// When the auto-detected address changes, the running server announces the
+/// new one by itself: it is never seen stopped, or even restarting.
 #[test]
 fn controller_follows_the_network() {
     let port = free_port();
@@ -397,7 +402,7 @@ fn controller_follows_the_network() {
             let status = controller.status();
             assert!(!matches!(status, Status::Failed(_)), "start failed");
             assert!(
-                !keeps_running || !matches!(status, Status::Stopped),
+                !keeps_running || status.is_running(),
                 "the server must keep running"
             );
             if relay_ip(&status) == Some(ip) {
@@ -608,4 +613,513 @@ async fn bad_tls_files_give_a_clear_error() {
         message.contains("could not read the TLS certificate"),
         "{message}"
     );
+}
+
+async fn tcp_client(server: SocketAddr, username: &str, password: &str) -> Client {
+    let stream = TcpStream::connect(server).await.unwrap();
+    let local = stream.local_addr().unwrap();
+    let conn = Arc::new(StreamClient::new(stream, server, local));
+    client_on(conn, server, username, password).await
+}
+
+/// Waits (a few seconds at most) until `condition` holds.
+async fn eventually(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Up to 0.3.1, the first TCP session that ended took the whole TCP
+/// listener with it: nobody could connect over TCP until a restart.
+#[tokio::test]
+async fn the_tcp_listener_outlives_its_sessions() {
+    let cfg = RuntimeConfig {
+        tcp: true,
+        ..config(free_port())
+    };
+    let server = TurnServer::start(&cfg).await.unwrap();
+    for round in 0..3 {
+        let c = tcp_client(server.local_addr(), "alice", "wonderland").await;
+        relay_roundtrip(&c)
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+        c.close().await.unwrap();
+    }
+    assert_eq!(server.stats().total_allocations, 3);
+    server.stop().await.unwrap();
+}
+
+/// A device that just vanishes (no goodbye, only its TCP connection closing)
+/// must not keep its relay port until the session expires ten minutes later.
+#[tokio::test]
+async fn a_closed_tcp_connection_ends_its_session() {
+    let port = free_port();
+    let relay_port = if port > 60000 { port - 300 } else { port + 300 };
+    let cfg = RuntimeConfig {
+        tcp: true,
+        // One relay port: a second session only fits once the first is gone.
+        relay_ports: Some((relay_port, relay_port)),
+        ..config(port)
+    };
+    let server = TurnServer::start(&cfg).await.unwrap();
+
+    let stream = TcpStream::connect(server.local_addr()).await.unwrap();
+    let local = stream.local_addr().unwrap();
+    let conn = Arc::new(StreamClient::new(stream, server.local_addr(), local));
+    let c = client_on(
+        Arc::clone(&conn) as Arc<dyn Conn + Send + Sync>,
+        server.local_addr(),
+        "alice",
+        "wonderland",
+    )
+    .await;
+    let relay = c.allocate().await.unwrap();
+    assert_eq!(relay.local_addr().unwrap().port(), relay_port);
+    eventually("the session", || server.stats().active_allocations == 1).await;
+    let sessions = server.sessions();
+    assert_eq!(sessions[0].transport, yourturn::server::Transport::Tcp);
+    assert_eq!(sessions[0].client, local);
+
+    // The connection closes; the relay was never released.
+    conn.close().await.unwrap();
+    eventually("the session to end", || {
+        server.stats().active_allocations == 0
+    })
+    .await;
+
+    assert!(server.sessions().is_empty());
+    c.close().await.unwrap();
+
+    // The port is free again, for a UDP client as well.
+    let again = client(server.local_addr(), "alice", "wonderland").await;
+    let relay_addr = relay_roundtrip(&again).await.unwrap();
+    assert_eq!(relay_addr.port(), relay_port);
+    again.close().await.unwrap();
+    assert_eq!(server.stats().total_allocations, 2);
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn sessions_are_listed_and_can_be_disconnected() {
+    let server = TurnServer::start(&config(free_port())).await.unwrap();
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let local = socket.local_addr().unwrap();
+    let c = client_on(socket, server.local_addr(), "alice", "wonderland").await;
+    let relay = c.allocate().await.unwrap();
+    let relay_addr = relay.local_addr().unwrap();
+
+    // The user name follows within a moment.
+    eventually("the session and its user", || {
+        server.sessions().first().is_some_and(|s| s.user.is_some())
+    })
+    .await;
+    let sessions = server.sessions();
+    assert_eq!(sessions.len(), 1);
+    let session = &sessions[0];
+    assert_eq!(session.user.as_deref(), Some("alice"));
+    assert_eq!(session.client, local);
+    assert_eq!(session.relay_addr, relay_addr);
+    assert_eq!(session.transport, yourturn::server::Transport::Udp);
+
+    assert!(server.disconnect(session.id));
+    assert!(!server.disconnect(session.id), "it is gone already");
+    assert!(!server.disconnect(9999));
+    assert!(server.sessions().is_empty());
+    assert_eq!(server.stats().active_allocations, 0);
+    // Its relay port is free right away…
+    eventually("the relay port", || {
+        std::net::UdpSocket::bind(relay_addr).is_ok()
+    })
+    .await;
+    // …and nothing reaches the device through it any more.
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    peer.send_to(b"anyone there?", relay_addr).await.unwrap();
+    let mut buf = [0u8; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), relay.recv_from(&mut buf))
+            .await
+            .is_err()
+    );
+
+    // Disconnecting is not a ban: the device can come back.
+    let back = client(server.local_addr(), "alice", "wonderland").await;
+    relay_roundtrip(&back).await.unwrap();
+    back.close().await.unwrap();
+    assert_eq!(server.stats().total_allocations, 2);
+
+    c.close().await.unwrap();
+    server.stop().await.unwrap();
+}
+
+/// Two devices that both use this server talk through it without their
+/// packets ever leaving it. With a public relay address that would need a
+/// router that sends packets back where they came from; many don't.
+#[tokio::test]
+async fn sessions_of_one_server_reach_each_other_directly() {
+    // An address no packet could really be sent to from here.
+    let public: IpAddr = "203.0.113.9".parse().unwrap();
+    let cfg = RuntimeConfig {
+        relay_ip: public,
+        ..config(free_port())
+    };
+    let server = TurnServer::start(&cfg).await.unwrap();
+    let a = client(server.local_addr(), "alice", "wonderland").await;
+    let b = client(server.local_addr(), "alice", "wonderland").await;
+    let relay_a = a.allocate().await.unwrap();
+    let relay_b = b.allocate().await.unwrap();
+    let (addr_a, addr_b) = (relay_a.local_addr().unwrap(), relay_b.local_addr().unwrap());
+    assert_eq!((addr_a.ip(), addr_b.ip()), (public, public));
+
+    // Each side allows the other by sending to it first.
+    relay_b.send_to(b"knock", addr_a).await.unwrap();
+    relay_a.send_to(b"hello b", addr_b).await.unwrap();
+    let mut buf = [0u8; 64];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(5), relay_b.recv_from(&mut buf))
+        .await
+        .expect("a's packet must reach b inside the server")
+        .unwrap();
+    assert_eq!((&buf[..n], from), (&b"hello b"[..], addr_a));
+
+    relay_b.send_to(b"hello a", addr_a).await.unwrap();
+    loop {
+        let (n, from) = tokio::time::timeout(Duration::from_secs(5), relay_a.recv_from(&mut buf))
+            .await
+            .expect("b's packet must reach a inside the server")
+            .unwrap();
+        assert_eq!(from, addr_b);
+        if &buf[..n] == b"hello a" {
+            break;
+        }
+    }
+    let stats = server.stats();
+    assert!(
+        stats.sent_bytes >= 14 && stats.received_bytes >= 14,
+        "{stats:?}"
+    );
+
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    server.stop().await.unwrap();
+}
+
+/// Whoever has the password can send packets through the relay. From a
+/// public relay address they must not reach this computer or its network.
+#[tokio::test]
+async fn a_public_relay_does_not_reach_this_computer() {
+    for lan_peers in [LanPeers::Auto, LanPeers::Allow] {
+        let cfg = RuntimeConfig {
+            relay_ip: "203.0.113.9".parse().unwrap(),
+            lan_peers,
+            ..config(free_port())
+        };
+        let server = TurnServer::start(&cfg).await.unwrap();
+        let c = client(server.local_addr(), "alice", "wonderland").await;
+        let relay = c.allocate().await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+
+        // Something on this computer that only listens on 127.0.0.1.
+        let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        relay
+            .send_to(b"let me in", local.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), local.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "{lan_peers:?}: a packet reached 127.0.0.1 through the relay"
+        );
+        // And nothing from there is passed on to the device.
+        local
+            .send_to(b"psst", (LOCALHOST, relay_port))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), relay.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        let stats = server.stats();
+        assert_eq!(stats.blocked_packets, 2, "{stats:?}");
+        assert_eq!(stats.relayed_bytes, 0, "{stats:?}");
+
+        c.close().await.unwrap();
+        server.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn every_user_has_a_password_of_their_own() {
+    let cfg = RuntimeConfig {
+        users: vec![
+            ("phone".into(), "pw-of-the-phone".into()),
+            ("laptop".into(), "pw-of-the-laptop".into()),
+        ],
+        ..config(free_port())
+    };
+    let server = TurnServer::start(&cfg).await.unwrap();
+    for (user, password) in [
+        ("alice", "wonderland"),
+        ("phone", "pw-of-the-phone"),
+        ("laptop", "pw-of-the-laptop"),
+    ] {
+        let c = client(server.local_addr(), user, password).await;
+        relay_roundtrip(&c)
+            .await
+            .unwrap_or_else(|e| panic!("{user}: {e:#}"));
+        c.close().await.unwrap();
+    }
+    // Not with somebody else's password.
+    let c = client(server.local_addr(), "phone", "pw-of-the-laptop").await;
+    assert!(c.allocate().await.is_err());
+    c.close().await.unwrap();
+
+    // The session list says who is who.
+    let c = client(server.local_addr(), "laptop", "pw-of-the-laptop").await;
+    let _relay = c.allocate().await.unwrap();
+    eventually("the user name", || {
+        server.sessions().first().and_then(|s| s.user.clone()) == Some("laptop".into())
+    })
+    .await;
+    c.close().await.unwrap();
+    server.stop().await.unwrap();
+}
+
+/// A device on two networks serves both: a client gets a relay on the
+/// address of the network it is on. And when the device moves to another
+/// network, the running server follows.
+#[tokio::test]
+async fn every_network_is_served_and_changes_apply_live() {
+    let port = free_port();
+    let elsewhere: IpAddr = "192.0.2.1".parse().unwrap();
+    let net = |interface: &str, ip: IpAddr, prefix| LocalAddress {
+        interface: interface.into(),
+        ip,
+        is_virtual: false,
+        prefix,
+    };
+    let cfg = RuntimeConfig {
+        listen_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        // The main address is on another network than the clients here.
+        relay_ip: elsewhere,
+        relay_ip_auto: true,
+        extra_ips: vec![LOCALHOST],
+        local_nets: vec![net("eth0", elsewhere, 24), net("lo", LOCALHOST, 8)],
+        tcp: true,
+        ..config(port)
+    };
+    let server = TurnServer::start(&cfg).await.unwrap();
+    let info = server.info();
+    assert_eq!(info.addresses(), [elsewhere, LOCALHOST]);
+    assert_eq!(info.turn_urls().len(), 4);
+    let addr = SocketAddr::new(LOCALHOST, port);
+
+    // Over UDP the client's own address tells its network…
+    let udp = client(addr, "alice", "wonderland").await;
+    assert_eq!(relay_roundtrip(&udp).await.unwrap().ip(), LOCALHOST);
+    // …over TCP, the address it connected to.
+    let tcp = tcp_client(addr, "alice", "wonderland").await;
+    assert_eq!(relay_roundtrip(&tcp).await.unwrap().ip(), LOCALHOST);
+
+    // The device moves to another network. Open sessions stay.
+    let staying = client(addr, "alice", "wonderland").await;
+    let open = staying.allocate().await.unwrap();
+    let moved: IpAddr = "127.0.0.2".parse().unwrap();
+    assert!(server.set_addresses(AddressBook::fixed(moved)));
+    assert!(
+        !server.set_addresses(AddressBook::fixed(moved)),
+        "no change"
+    );
+    let info = server.info();
+    assert_eq!(info.addresses(), [moved]);
+    assert_eq!(
+        info.turn_url(),
+        format!("turn:127.0.0.2:{port}?transport=udp")
+    );
+    let other = client(addr, "alice", "wonderland").await;
+    let relay = other.allocate().await.unwrap();
+    assert_eq!(relay.local_addr().unwrap().ip(), moved);
+    assert_eq!(server.stats().active_allocations, 2);
+    assert_eq!(open.local_addr().unwrap().ip(), LOCALHOST);
+
+    for c in [udp, tcp, staying, other] {
+        c.close().await.unwrap();
+    }
+    server.stop().await.unwrap();
+}
+
+/// Sends raw text to the API and returns the whole answer.
+async fn raw_http(api: SocketAddr, request: &str) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut stream = TcpStream::connect(api).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer
+}
+
+#[tokio::test]
+async fn the_api_lists_and_disconnects_sessions() {
+    use yourturn::api::request;
+    let cfg = RuntimeConfig {
+        api: Some(ApiSettings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: None,
+        }),
+        ..config(free_port())
+    };
+    let server = TurnServer::start(&cfg).await.unwrap();
+    let api = server.api_addr().expect("the API is on");
+
+    let c = client(server.local_addr(), "alice", "wonderland").await;
+    let _relay = c.allocate().await.unwrap();
+    eventually("the user name", || {
+        server.sessions().first().is_some_and(|s| s.user.is_some())
+    })
+    .await;
+
+    let (code, body) = request(api, None, "GET", "/status").await.unwrap();
+    assert_eq!(code, 200, "{body}");
+    let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status["version"], yourturn::VERSION);
+    assert_eq!(status["sessions"], 1);
+    assert_eq!(status["port"], server.local_addr().port());
+
+    let (code, sessions_body) = request(api, None, "GET", "/sessions").await.unwrap();
+    assert_eq!(code, 200);
+    let sessions: serde_json::Value = serde_json::from_str(&sessions_body).unwrap();
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["user"], "alice");
+    assert_eq!(sessions[0]["transport"], "udp");
+    let id = sessions[0]["id"].as_u64().unwrap();
+
+    let (code, metrics) = request(api, None, "GET", "/metrics").await.unwrap();
+    assert_eq!(code, 200);
+    assert!(
+        metrics.contains("yourturn_sessions{transport=\"udp\"} 1\n"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("yourturn_sessions_total 1\n"), "{metrics}");
+    assert!(metrics.contains("# TYPE yourturn_relayed_bytes_total counter\n"));
+    // The API never shows a password.
+    for text in [&body, &sessions_body, &metrics] {
+        assert!(!text.contains("wonderland"));
+    }
+
+    let (code, _) = request(api, None, "POST", "/sessions/9999/disconnect")
+        .await
+        .unwrap();
+    assert_eq!(code, 404);
+    let path = format!("/sessions/{id}/disconnect");
+    let (code, _) = request(api, None, "GET", &path).await.unwrap();
+    assert_eq!(code, 405, "reading must never disconnect");
+    assert_eq!(server.sessions().len(), 1);
+    let (code, body) = request(api, None, "POST", &path).await.unwrap();
+    assert_eq!(code, 200, "{body}");
+    assert!(server.sessions().is_empty());
+    assert_eq!(request(api, None, "GET", "/nope").await.unwrap().0, 404);
+    assert_eq!(request(api, None, "POST", "/status").await.unwrap().0, 405);
+
+    // A web page in a browser on this computer must not get in: neither
+    // with a request of its own, nor by pointing its domain at 127.0.0.1.
+    let from_a_page = format!(
+        "POST /sessions/1/disconnect HTTP/1.1\r\nHost: {api}\r\nOrigin: https://evil.example\r\n\r\n"
+    );
+    assert!(raw_http(api, &from_a_page)
+        .await
+        .starts_with("HTTP/1.1 403"));
+    let rebound = "GET /sessions HTTP/1.1\r\nHost: evil.example:3480\r\n\r\n";
+    assert!(raw_http(api, rebound).await.starts_with("HTTP/1.1 403"));
+    assert!(raw_http(api, "nonsense\r\n\r\n")
+        .await
+        .starts_with("HTTP/1.1 400"));
+
+    c.close().await.unwrap();
+    server.stop().await.unwrap();
+    TcpListener::bind(api).await.expect("API port released");
+}
+
+#[tokio::test]
+async fn the_api_asks_for_its_token() {
+    use yourturn::api::request;
+    let cfg = RuntimeConfig {
+        api: Some(ApiSettings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: Some("s3cret-token".into()),
+        }),
+        ..config(free_port())
+    };
+    let server = TurnServer::start(&cfg).await.unwrap();
+    let api = server.api_addr().unwrap();
+    for path in ["/status", "/sessions", "/metrics"] {
+        assert_eq!(request(api, None, "GET", path).await.unwrap().0, 401);
+        assert_eq!(
+            request(api, Some("wrong"), "GET", path).await.unwrap().0,
+            401
+        );
+        assert_eq!(
+            request(api, Some("s3cret-token"), "GET", path)
+                .await
+                .unwrap()
+                .0,
+            200
+        );
+    }
+    let (code, _) = request(api, None, "POST", "/sessions/1/disconnect")
+        .await
+        .unwrap();
+    assert_eq!(code, 401);
+    // With a token, any host name will do (a server reached by its name).
+    let named = "GET /status HTTP/1.1\r\nHost: turn.example.com\r\nAuthorization: Bearer s3cret-token\r\n\r\n";
+    assert!(raw_http(api, named).await.starts_with("HTTP/1.1 200"));
+    server.stop().await.unwrap();
+
+    // A busy API port is a clear error, and nothing is left running.
+    let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free_port();
+    let cfg = RuntimeConfig {
+        api: Some(ApiSettings {
+            listen: blocker.local_addr().unwrap(),
+            token: None,
+        }),
+        ..config(port)
+    };
+    let message = format!(
+        "{:#}",
+        TurnServer::start(&cfg).await.err().expect("must fail")
+    );
+    assert!(message.contains("API address"), "{message}");
+    std::net::UdpSocket::bind(("127.0.0.1", port)).expect("TURN port not kept");
+}
+
+/// A user name is whatever a stranger sends. It must not be able to add
+/// lines to the log or send control codes to the terminal showing it.
+#[tokio::test]
+async fn a_user_name_cannot_forge_log_lines() {
+    yourturn::logging::init(false, false);
+    let server = TurnServer::start(&config(free_port())).await.unwrap();
+    let name = "eve\n23:59:59 INFO  New relay session: user \"admin\"\u{1b}[2J";
+    // (Only a few rejected logins a minute are logged; the other tests of
+    // this file cause one.)
+    let c = client(server.local_addr(), name, "whatever").await;
+    assert!(c.allocate().await.is_err());
+    c.close().await.unwrap();
+    server.stop().await.unwrap();
+
+    let log = yourturn::logging::text();
+    let line = log
+        .lines()
+        .find(|l| l.contains("Rejected unknown user \"eve"))
+        .unwrap_or_else(|| panic!("the rejected login is logged:\n{log}"));
+    assert!(
+        line.contains("eve\\n23:59:59 INFO  New relay session: user \"admin\"\\u{1b}[2J"),
+        "{line}"
+    );
+    assert!(!log.contains('\u{1b}'));
+    assert!(!log
+        .lines()
+        .any(|l| l.starts_with("23:59:59 INFO  New relay session")));
 }

@@ -4,6 +4,82 @@ All notable changes to YourTURN are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project uses [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-02
+
+### Fixed
+- **TURN over TCP and TLS stopped accepting connections as soon as the first
+  TCP or TLS session ended** (0.3.0 and 0.3.1). UDP kept working, so it was
+  easy to miss. Update if you use TCP or TLS.
+- Anyone could use up the server's connections by opening TCP connections
+  and sending nothing: each one was kept for 11 minutes, and about a
+  thousand of them stopped the server from relaying at all, over UDP too. A
+  connection without a relay session is now closed after 20 seconds without
+  a complete message, and after 60 seconds in any case; one address can hold
+  16 such connections at a time; connections can use at most half of the
+  open files the system allows, and that limit is raised at start. Refused
+  connections are reported in the log (once a minute) and counted.
+- A relay session lived on for up to ten minutes after its TCP or TLS
+  connection had closed, keeping its relay port. It ends with its
+  connection now.
+- A user name is whatever a client sends, and it was written to the log as
+  it came: a line break in it forged log lines, and control codes reached
+  the terminal. Such text is escaped now. Rejected logins and the protocol
+  library's messages about malformed packets are limited to a few lines a
+  minute, with a count of what was left out, so a flood of them can't fill
+  the log.
+- VPN detection: the adapters of sing-box, Clash/Mihomo, Hiddify, NekoRay,
+  v2rayN and similar clients are recognised as tunnels on Windows.
+
+### Added
+- **Several users.** Any number of users next to the main one, each with a
+  password of their own, so a device can lose access without anybody else
+  changing theirs. App: *Settings → Authentication → More users*; CLI:
+  `--user NAME:PASSWORD`; settings file: `[[users]]`. The yourfile.here
+  panel and `yourturn info --for NAME` make a link per user.
+- **Sessions.** The desktop app lists the devices using the relay (user,
+  address, transport, duration, traffic) with a *Disconnect* button. For
+  servers: `yourturn sessions` and `yourturn disconnect <ID>`.
+- **A local API** (`--api 127.0.0.1:3480`, off by default): `/status`,
+  `/sessions`, `POST /sessions/<id>/disconnect` and `/metrics` in Prometheus
+  format. It needs a token away from 127.0.0.1, never shows passwords and
+  refuses requests from web pages.
+- **Where a relay may send** (`lan_peers`: `auto`, `allow`, `deny`). By
+  default a relay with a public address no longer passes traffic to
+  local-network addresses, so the password is not a way into your network;
+  a relay on a local address works as before. This computer itself,
+  link-local addresses and multicast are never reachable.
+- **Several networks at once.** With automatic addresses, a device on two
+  networks (Wi-Fi and Ethernet, or a phone's Wi-Fi and its own hotspot)
+  announces both, and each client gets a relay on the address of the
+  network it is on.
+- Two devices that use the same server exchange their packets inside it, so
+  a public relay address no longer depends on a router that can send
+  packets back in ("hairpin").
+- For servers: a log file per day (`--log-dir`, kept for 14 days), a systemd
+  service installer (`install-service.sh`), and a container image for
+  amd64, arm64 and armv7 (`ghcr.io/iprodev/yourturn`).
+- The crate is published on crates.io as `your-turn`
+  (`cargo install your-turn`); the programs keep the name `yourturn`.
+
+### Changed
+- When the network changes, the running server announces the new address
+  without restarting, so sessions on a network that is still there go on.
+- Sessions are counted when they open; statistics no longer lag a second
+  behind.
+- The log calls relay sessions by number and shows how they were connected
+  (UDP, TCP, TLS).
+- The listening and relay sockets keep going after passing receive errors
+  (Windows reports undeliverable replies that way) instead of giving up.
+
+### Upgrade notes
+- If your server has a **public address** and a device on the server's own
+  network takes part in connections *without* using the relay itself, set
+  `lan_peers = "allow"` (*Settings → Network → Reach devices on a local
+  network → Always*). Nothing changes for relays on a local network.
+- Rust API: the package is now `your-turn` (the library is still
+  `yourturn`), `RuntimeConfig` has new fields, and `Controller` detectors
+  return an `AddressBook`.
+
 ## [0.3.1] - 2026-12-02
 
 ### Changed

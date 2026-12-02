@@ -90,6 +90,15 @@ fn info_json(info: &ServerInfo) -> Value {
         "turnsUrl": info.turns_url(),
         "transports": info.transports(),
         "warning": info.port_forwarding_hint(&net::local_addresses()),
+        // This device's addresses on other networks (Wi-Fi next to its own
+        // hotspot), served at the same time; null if there are none.
+        "alsoOn": (!info.extra_ips.is_empty()).then(|| {
+            info.extra_ips
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }),
     })
 }
 

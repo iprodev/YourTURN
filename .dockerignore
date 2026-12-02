@@ -1,0 +1,5 @@
+# The image is built from prebuilt executables: only these are needed.
+*
+!dist/yourturn-linux-*
+!packaging/docker/data
+!packaging/docker/data/**

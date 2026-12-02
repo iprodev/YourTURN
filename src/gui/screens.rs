@@ -203,6 +203,7 @@ fn home(app: &mut App, ui: &mut Ui, status: &Status) {
             return;
         };
         app.connection_rows(ui, &info, 86.0);
+        app.other_networks(ui, &info);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let half = (ui.available_width() - 8.0) / 2.0;
@@ -235,4 +236,9 @@ fn home(app: &mut App, ui: &mut Ui, status: &Status) {
             ui.label(RichText::new(hint).font(regular(12.0)).color(p.warning));
         }
     });
+
+    if status.is_running() {
+        ui.add_space(14.0);
+        app.sessions_card(ui, status);
+    }
 }

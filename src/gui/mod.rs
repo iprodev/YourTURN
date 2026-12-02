@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText, ScrollArea, TextEdit, Ui};
 
 use crate::config::{
-    default_config_path, generate_password, Config, Field, GENERATED_PASSWORD_LEN,
+    default_config_path, generate_password, Config, Field, LanPeers, User, GENERATED_PASSWORD_LEN,
 };
 use crate::controller::{Controller, Status};
 use crate::info::ServerInfo;
@@ -37,6 +37,8 @@ const DEFAULT_RELAY_RANGE: (u16, u16) = (49152, 65535);
 /// How often the address preview is refreshed while the server is off. (A
 /// running server follows the network by itself.)
 const NETWORK_REFRESH: Duration = Duration::from_secs(5);
+/// Most sessions listed on the home screen.
+const MAX_SESSION_ROWS: usize = 30;
 
 /// Opens the desktop app and blocks until it quits. If it already runs (maybe
 /// hidden in the tray), its window is shown instead.
@@ -125,6 +127,9 @@ pub(crate) struct App {
     page: Page,
     /// The yourfile.here panel is open.
     yourfile_open: bool,
+    /// The additional user the yourfile.here link is for (`None` = the
+    /// main user).
+    link_user: Option<String>,
     /// QR code texture for the current yourfile.here link.
     qr_cache: Option<(String, egui::TextureHandle)>,
     /// Tray (menu bar) icon, if the desktop has a tray.
@@ -177,11 +182,19 @@ impl App {
             palette: Palette::for_theme(ctx.theme()),
             page: Page::Home,
             yourfile_open: false,
+            link_user: None,
             qr_cache: None,
             tray: tray::Tray::new(ctx, ICON_PNG),
             quitting: false,
         };
         app.refresh_network();
+        let log_dir = app.config.log_dir.trim();
+        if !log_dir.is_empty() {
+            match logging::set_log_dir(Some(std::path::Path::new(log_dir))) {
+                Ok(()) => log::info!("Writing the log to a file per day in {log_dir}"),
+                Err(e) => log::warn!("Could not write log files in {log_dir}: {e}"),
+            }
+        }
         log::info!("{APP_NAME} {VERSION} ready.");
         Ok(app)
     }
@@ -415,6 +428,158 @@ impl App {
         }
     }
 
+    /// The other networks a running server is reachable on, if any.
+    pub(crate) fn other_networks(&self, ui: &mut Ui, info: &ServerInfo) {
+        if info.extra_ips.is_empty() {
+            return;
+        }
+        let ips: Vec<String> = info.extra_ips.iter().map(ToString::to_string).collect();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!(
+                "Also on {}: each device is served on the network it is on.",
+                ips.join(", ")
+            ))
+            .font(regular(12.0))
+            .color(self.palette.muted),
+        );
+    }
+
+    /// The devices using the relay right now, each with a way to end its
+    /// session.
+    pub(crate) fn sessions_card(&mut self, ui: &mut Ui, status: &Status) {
+        let Status::Running { stats, .. } = status else {
+            return;
+        };
+        let p = self.palette;
+        let sessions = stats.sessions();
+        let mut disconnect = None;
+        widgets::card(ui, &p, |ui| {
+            widgets::section_title(ui, &p, "Sessions");
+            ui.add_space(4.0);
+            if sessions.is_empty() {
+                ui.label(
+                    RichText::new("No device is using the relay right now.")
+                        .font(regular(13.0))
+                        .color(p.muted),
+                );
+                return;
+            }
+            for (i, s) in sessions.iter().take(MAX_SESSION_ROWS).enumerate() {
+                if i > 0 {
+                    ui.add_space(4.0);
+                }
+                ui.horizontal(|ui| {
+                    let text_width = (ui.available_width() - 104.0).max(80.0);
+                    ui.allocate_ui(egui::vec2(text_width, 38.0), |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            let user = s.user.as_deref().map(logging::printable);
+                            let who =
+                                format!("{} · {}", user.as_deref().unwrap_or("…"), s.client.ip());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(who).font(semibold(13.0)).color(p.text),
+                                )
+                                .truncate(),
+                            );
+                            let detail = format!(
+                                "{} · {} · sent {} · received {}",
+                                s.transport.as_str(),
+                                format_duration(Duration::from_secs(s.seconds)),
+                                format_bytes(s.sent),
+                                format_bytes(s.received)
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(detail).font(regular(12.0)).color(p.muted),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button("Disconnect")
+                            .on_hover_text(
+                                "End this session. The device can connect again; to keep it \
+                                 out, remove its user or change the password.",
+                            )
+                            .clicked()
+                        {
+                            disconnect = Some(s.id);
+                        }
+                    });
+                });
+            }
+            if sessions.len() > MAX_SESSION_ROWS {
+                ui.label(
+                    RichText::new(format!("and {} more", sessions.len() - MAX_SESSION_ROWS))
+                        .font(regular(12.0))
+                        .color(p.muted),
+                );
+            }
+        });
+        if let Some(id) = disconnect {
+            if stats.disconnect(id) {
+                self.notify(NoticeKind::Info, "Session ended");
+            }
+        }
+    }
+
+    /// The additional users: a name and a password each.
+    fn users_editor(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        field_label(
+            ui,
+            &p,
+            "More users (optional)",
+            "Give each device or person a name and a password of their own. \
+             Removing one takes the relay away from that device only.",
+        );
+        let show = self.show_password;
+        let mut remove = None;
+        for (i, user) in self.config.users.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut user.name)
+                        .hint_text("name")
+                        .desired_width(108.0)
+                        .margin(egui::vec2(8.0, 6.0)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut user.password)
+                            .password(!show)
+                            .hint_text("password")
+                            .desired_width(ui.available_width())
+                            .margin(egui::vec2(8.0, 6.0)),
+                    );
+                });
+            });
+        }
+        if let Some(i) = remove {
+            self.config.users.remove(i);
+        }
+        if ui
+            .button("Add user")
+            .on_hover_text("A new user with a random password")
+            .clicked()
+        {
+            let name = (self.config.users.len() + 1..)
+                .map(|n| format!("device{n}"))
+                .find(|name| self.config.users.iter().all(|u| u.name.trim() != name))
+                .unwrap_or_default();
+            self.config.users.push(User {
+                name,
+                password: generate_password(GENERATED_PASSWORD_LEN),
+            });
+        }
+    }
+
     /// All settings, grouped into cards. Disabled while the server runs.
     pub(crate) fn settings_form(&mut self, ui: &mut Ui, status: &Status) {
         let p = self.palette;
@@ -554,6 +719,24 @@ impl App {
                     ui.label(RichText::new("any port").color(p.muted));
                 }
             });
+            field_label(
+                ui,
+                &p,
+                "Reach devices on a local network",
+                "Whether devices that use the relay may reach addresses on a local network \
+                 through it.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                for choice in LanPeers::ALL {
+                    ui.radio_value(&mut self.config.lan_peers, choice, choice.label());
+                }
+            });
+            ui.label(
+                RichText::new(self.config.lan_peers.description())
+                    .font(regular(12.0))
+                    .color(p.muted),
+            );
+
             // Behind a router, random relay ports can't be forwarded.
             if let Some(hint) = self
                 .preview_info()
@@ -682,6 +865,8 @@ impl App {
                         .text_color_opt(invalid(Field::Password).then_some(p.danger)),
                 );
             });
+
+            self.users_editor(ui);
 
             field_label(
                 ui,

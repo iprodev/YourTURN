@@ -187,6 +187,13 @@ private fun HomePage(state: AppState, requestNotifications: () -> Unit) {
                     "Password", info.password, { state.copy("password", info.password, sensitive = true) },
                     secretShown = state.showPassword, onToggleSecret = { state.showPassword = !state.showPassword },
                 )
+                info.alsoOn?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Also on $it: each device is served on the network it is on.",
+                        color = p.muted, fontSize = 12.sp, lineHeight = 16.sp,
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PrimaryButton("Copy iceServers", Modifier.weight(1f)) {

@@ -2,7 +2,14 @@ name: Release
 
 # Builds ready-to-run binaries for Windows, Linux, macOS and Android (plus
 # static command-line executables for Linux servers) and attaches them to
-# the GitHub Release of the tag.
+# the GitHub Release of the tag. For a release it also pushes the container
+# image to ghcr.io and publishes the crate on crates.io.
+#
+# Secrets (Settings → Secrets and variables → Actions):
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
+#   ANDROID_KEY_PASSWORD   the signing key of the Android app
+#   CARGO_REGISTRY_TOKEN   a crates.io token; without it the crate is not
+#                          published and everything else works as usual
 #
 # Triggered by:
 #   * pushing a tag like v1.2.3            (git tag v1.2.3 && git push origin v1.2.3)
@@ -308,6 +315,65 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
 
+  # The command-line server as a container image for amd64, arm64 and armv7,
+  # made from the static executables above. Test builds build and try it;
+  # only a release pushes it (ghcr.io/<owner>/yourturn:<version> and :latest).
+  docker:
+    name: Container image
+    needs: [build, cli, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG || github.ref }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: yourturn-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Build and try the image
+        run: |
+          ls -la dist
+          docker buildx create --use --name yourturn > /dev/null
+          docker buildx build --platform linux/amd64 --load -t yourturn:test .
+          docker run --rm yourturn:test --version
+          # A real start: it must open its port, write its settings to the
+          # volume and stop cleanly.
+          docker run -d --name yourturn-test -e YOURTURN_API=0.0.0.0:3480 -e YOURTURN_API_TOKEN=test-token \
+            -p 127.0.0.1:34800:3480/tcp yourturn:test
+          sleep 5
+          curl -fsS -H "Authorization: Bearer test-token" http://127.0.0.1:34800/status
+          docker stop yourturn-test
+          docker logs yourturn-test > start.log 2>&1
+          cat start.log
+          grep -q "TURN server listening on 0.0.0.0:3478" start.log
+          grep -q "TURN server stopped" start.log
+          # Every architecture must build.
+          docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 .
+
+      - name: Push the image
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${TAG#v}"
+          IMAGE="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          TAGS="-t $IMAGE:$VERSION"
+          # "latest" follows final versions only, not pre-releases.
+          case "$VERSION" in
+            *-*) ;;
+            *) TAGS="$TAGS -t $IMAGE:latest" ;;
+          esac
+          # shellcheck disable=SC2086
+          docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 $TAGS --push .
+          echo "::notice::Pushed $IMAGE:$VERSION"
+
   publish:
     name: Publish GitHub Release
     needs: [build, cli, android]
@@ -326,6 +392,8 @@ jobs:
 
       - name: Checksums
         run: |
+          # The installer of the Linux service is downloaded by its users.
+          cp packaging/linux/install-service.sh dist/
           cd dist
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -362,6 +430,13 @@ jobs:
           ./yourturn start
           \`\`\`
 
+          Or install it as a service (systemd), or run the container image:
+
+          \`\`\`sh
+          curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/install-service.sh | sudo YOURTURN_VERSION=${TAG} sh
+          docker run -d --name yourturn --restart unless-stopped --network host -v yourturn:/data ghcr.io/${GITHUB_REPOSITORY,,}:${VERSION}
+          \`\`\`
+
           EOF
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "Release $TAG exists; uploading assets."
@@ -370,3 +445,45 @@ jobs:
               --title "YourTURN $TAG" --notes-file notes.md --generate-notes
           fi
           gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+
+  # The crate on crates.io (`cargo install your-turn`). Runs last, and only
+  # for a release: a published version can never be replaced.
+  crate:
+    name: Publish on crates.io
+    needs: [publish, docker]
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          VERSION="${TAG#v}"
+          NAME=$(grep -m1 '^name = ' Cargo.toml | cut -d'"' -f2)
+          CURRENT=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::notice::The CARGO_REGISTRY_TOKEN secret is not set: $NAME $VERSION is not published on crates.io."
+            exit 0
+          fi
+          # The crate is published exactly as it is in the tag.
+          if [ "$CURRENT" != "$VERSION" ]; then
+            echo "::error::Cargo.toml says $CURRENT but the tag is $TAG: not publishing on crates.io. Set the version in Cargo.toml before tagging."
+            exit 1
+          fi
+          # Running the workflow again for a tag must not fail here.
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' -A "yourturn-release (https://github.com/$GITHUB_REPOSITORY)" \
+            "https://crates.io/api/v1/crates/$NAME/$VERSION")
+          if [ "$CODE" = "200" ]; then
+            echo "::notice::$NAME $VERSION is on crates.io already."
+            exit 0
+          fi
+          cargo publish --locked
+          echo "::notice::Published $NAME $VERSION on crates.io"

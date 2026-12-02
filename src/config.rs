@@ -4,14 +4,14 @@
 use std::fmt;
 use std::fs;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::net;
+use crate::net::{self, AddressBook, LocalAddress};
 use crate::yourfile::{RelayMode, DEFAULT_APP_URL};
 
 /// Standard STUN/TURN port (RFC 8489 / RFC 8656).
@@ -22,6 +22,62 @@ pub const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0";
 pub const DEFAULT_USERNAME: &str = "yourturn";
 pub const DEFAULT_REALM: &str = "yourturn";
 pub const GENERATED_PASSWORD_LEN: usize = 20;
+
+/// Whether sessions may relay to addresses on private (local) networks.
+///
+/// Whoever has the password can send data through the relay. On a server
+/// that is reachable from the internet, that must not include the devices
+/// on the server's own network.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum LanPeers {
+    /// Allowed when the relay address itself is a local one (a relay for
+    /// your own network), refused when it is a public address.
+    #[default]
+    Auto,
+    /// Always allowed.
+    Allow,
+    /// Never allowed.
+    Deny,
+}
+
+impl LanPeers {
+    pub const ALL: [LanPeers; 3] = [LanPeers::Auto, LanPeers::Allow, LanPeers::Deny];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LanPeers::Auto => "Automatic",
+            LanPeers::Allow => "Always",
+            LanPeers::Deny => "Never",
+        }
+    }
+
+    /// One-line explanation shown next to the choice.
+    pub fn description(self) -> &'static str {
+        match self {
+            LanPeers::Auto => {
+                "A relay on your local network reaches the devices there. A relay with a \
+                 public address does not: people you give the password to can't reach into \
+                 your network."
+            }
+            LanPeers::Allow => {
+                "Also from a public relay address. Choose this only if devices on this \
+                 network must be reached through the relay."
+            }
+            LanPeers::Deny => "The relay only passes traffic to and from internet addresses.",
+        }
+    }
+}
+
+/// An additional TURN user.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct User {
+    pub name: String,
+    pub password: String,
+}
 
 /// Persistent, user-editable settings.
 ///
@@ -72,6 +128,19 @@ pub struct Config {
     pub yourfile_mode: RelayMode,
     /// Address of the yourfile.here app; change it for a self-hosted copy.
     pub yourfile_url: String,
+    /// Whether sessions may relay to local-network addresses.
+    pub lan_peers: LanPeers,
+    /// `IP:port` of the local control API (sessions, Prometheus metrics).
+    /// Empty = off.
+    pub api_listen: String,
+    /// Token clients of the API must send. Required unless the API listens
+    /// on this computer only (127.0.0.1).
+    pub api_token: String,
+    /// Directory for daily log files. Empty = no log files.
+    pub log_dir: String,
+    /// More users next to `username`: give each device or person their own
+    /// password, and take it away again without changing the others.
+    pub users: Vec<User>,
 }
 
 impl Default for Config {
@@ -94,6 +163,11 @@ impl Default for Config {
             background: true,
             yourfile_mode: RelayMode::default(),
             yourfile_url: DEFAULT_APP_URL.to_owned(),
+            lan_peers: LanPeers::default(),
+            api_listen: String::new(),
+            api_token: String::new(),
+            log_dir: String::new(),
+            users: Vec::new(),
         }
     }
 }
@@ -108,8 +182,19 @@ pub struct RuntimeConfig {
     pub relay_ip: IpAddr,
     /// `true` when `relay_ip` was detected automatically.
     pub relay_ip_auto: bool,
+    /// With an automatic address: this device's addresses on other
+    /// networks, served at the same time.
+    pub extra_ips: Vec<IpAddr>,
+    /// With an automatic address: every local address, to find the network
+    /// a client is on.
+    pub local_nets: Vec<LocalAddress>,
     pub username: String,
     pub password: String,
+    /// More `(username, password)` pairs.
+    pub users: Vec<(String, String)>,
+    pub lan_peers: LanPeers,
+    /// The local control API, if it is on.
+    pub api: Option<ApiSettings>,
     pub realm: String,
     /// Inclusive relay port range, `None` = any port.
     pub relay_ports: Option<(u16, u16)>,
@@ -119,6 +204,24 @@ pub struct RuntimeConfig {
     pub tls: Option<TlsSettings>,
     /// Host name for `turns:` URLs.
     pub domain: Option<String>,
+}
+
+impl RuntimeConfig {
+    /// The addresses this configuration announces.
+    pub fn address_book(&self) -> AddressBook {
+        AddressBook {
+            primary: self.relay_ip,
+            extras: self.extra_ips.clone(),
+            locals: self.local_nets.clone(),
+        }
+    }
+}
+
+/// The local control API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiSettings {
+    pub listen: SocketAddr,
+    pub token: Option<String>,
 }
 
 /// TURN over TLS.
@@ -148,6 +251,8 @@ pub enum Field {
     SharedSecret,
     Tls,
     Domain,
+    Users,
+    Api,
 }
 
 impl fmt::Display for ConfigError {
@@ -299,7 +404,65 @@ impl Config {
             ));
         }
 
+        let mut names = vec![username];
+        for user in &self.users {
+            let name = user.name.trim();
+            if name.is_empty() || user.password.is_empty() {
+                return Err(err(
+                    Field::Users,
+                    "Every additional user needs a name and a password.",
+                ));
+            }
+            if name.len() > 508
+                || turn::auth::prepare_opaque_string(name).is_err()
+                || turn::auth::prepare_opaque_string(&user.password).is_err()
+            {
+                return Err(err(
+                    Field::Users,
+                    format!("User \"{name}\": the name or password contains invalid characters."),
+                ));
+            }
+            if names.contains(&name) {
+                return Err(err(
+                    Field::Users,
+                    format!("There are two users named \"{name}\"."),
+                ));
+            }
+            names.push(name);
+        }
+
+        self.api_settings()?;
+
         Ok(())
+    }
+
+    /// The control API settings, checked. `None` = off.
+    fn api_settings(&self) -> Result<Option<ApiSettings>, ConfigError> {
+        let listen = self.api_listen.trim();
+        if listen.is_empty() {
+            return Ok(None);
+        }
+        let listen: SocketAddr = listen.parse().map_err(|_| {
+            err(
+                Field::Api,
+                format!("API address \"{listen}\" must look like 127.0.0.1:3480."),
+            )
+        })?;
+        let token = self.api_token.trim();
+        if token.is_empty() && !listen.ip().is_loopback() {
+            return Err(err(
+                Field::Api,
+                "The API can disconnect sessions: set an API token before opening it to other \
+                 computers, or listen on 127.0.0.1.",
+            ));
+        }
+        if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(err(Field::Api, "The API token must not contain spaces."));
+        }
+        Ok(Some(ApiSettings {
+            listen,
+            token: (!token.is_empty()).then(|| token.to_owned()),
+        }))
     }
 
     /// TLS is on once a certificate or key file is set.
@@ -310,7 +473,7 @@ impl Config {
     /// Validates the settings and resolves automatic values (such as the relay
     /// IP) into concrete ones.
     pub fn resolve(&self) -> Result<RuntimeConfig, ConfigError> {
-        self.resolve_with(net::detect_local_ip)
+        self.resolve_with_book(net::address_book)
     }
 
     /// Like [`Config::resolve`] but with a custom LAN IP detector
@@ -319,20 +482,29 @@ impl Config {
         &self,
         detect: impl FnOnce(bool) -> Option<IpAddr>,
     ) -> Result<RuntimeConfig, ConfigError> {
+        self.resolve_with_book(|ipv6| detect(ipv6).map(AddressBook::fixed))
+    }
+
+    /// Like [`Config::resolve`] but with a custom source for this device's
+    /// addresses (`ipv6 -> Option<AddressBook>`).
+    pub fn resolve_with_book(
+        &self,
+        detect: impl FnOnce(bool) -> Option<AddressBook>,
+    ) -> Result<RuntimeConfig, ConfigError> {
         self.validate()?;
 
         let listen_ip = parse_ip(&self.listen_address).expect("validated");
-        let (relay_ip, relay_ip_auto) = match parse_ip(&self.public_ip) {
-            Some(ip) => (ip, false),
-            None if !listen_ip.is_unspecified() => (listen_ip, false),
+        let (book, relay_ip_auto) = match parse_ip(&self.public_ip) {
+            Some(ip) => (AddressBook::fixed(ip), false),
+            None if !listen_ip.is_unspecified() => (AddressBook::fixed(listen_ip), false),
             None => {
-                let ip = detect(listen_ip.is_ipv6()).ok_or_else(|| {
+                let book = detect(listen_ip.is_ipv6()).ok_or_else(|| {
                     err(
                         Field::PublicIp,
                         "Could not detect a local network address. Connect to a network or enter the IP manually.",
                     )
                 })?;
-                (ip, true)
+                (book, true)
             }
         };
 
@@ -351,10 +523,19 @@ impl Config {
         Ok(RuntimeConfig {
             listen_ip,
             port: self.port,
-            relay_ip,
+            relay_ip: book.primary,
             relay_ip_auto,
+            extra_ips: book.extras,
+            local_nets: book.locals,
             username: self.username.trim().to_owned(),
             password: self.password.clone(),
+            users: self
+                .users
+                .iter()
+                .map(|u| (u.name.trim().to_owned(), u.password.clone()))
+                .collect(),
+            lan_peers: self.lan_peers,
+            api: self.api_settings()?,
             realm: self.realm.trim().to_owned(),
             relay_ports,
             shared_secret: (!secret.is_empty()).then(|| secret.to_owned()),
@@ -376,7 +557,11 @@ impl Config {
              # Leave `public_ip` empty to auto-detect the LAN IP.\n\
              # Set relay_port_min/relay_port_max to 0 to let the OS pick relay ports.\n\
              # TURN over TLS: set tls_cert and tls_key (PEM files) and domain.\n\
-             # yourfile_mode: alongside | instead | always (yourfile.here setup links).\n\n{body}"
+             # yourfile_mode: alongside | instead | always (yourfile.here setup links).\n\
+             # lan_peers: auto | allow | deny (may sessions relay to local-network addresses?).\n\
+             # api_listen = \"127.0.0.1:3480\" turns on the local API (sessions, /metrics).\n\
+             # log_dir = \"/var/log/yourturn\" also writes the log to a file per day.\n\
+             # More users: add [[users]] tables with `name` and `password`.\n\n{body}"
         )
     }
 
@@ -738,6 +923,111 @@ mod tests {
         assert_eq!(partial.username, "alice");
         assert_eq!(partial.listen_address, DEFAULT_LISTEN_ADDRESS);
         assert!(!partial.password.is_empty());
+    }
+
+    #[test]
+    fn users_api_and_peer_rules() {
+        let user = |name: &str, password: &str| User {
+            name: name.into(),
+            password: password.into(),
+        };
+        let mut cfg = Config {
+            users: vec![user("phone", "pw-1"), user(" laptop ", "pw:2 with spaces")],
+            lan_peers: LanPeers::Deny,
+            api_listen: "127.0.0.1:3480".into(),
+            log_dir: "/var/log/yourturn".into(),
+            ..Config::default()
+        };
+        // Survives the settings file, as [[users]] tables.
+        let text = cfg.to_toml();
+        assert!(text.contains("[[users]]"), "{text}");
+        assert!(text.contains("lan_peers = \"deny\""), "{text}");
+        assert_eq!(Config::from_toml(&text).unwrap(), cfg);
+        // Old files without the new settings still load.
+        let old = Config::from_toml("port = 5000").unwrap();
+        assert!(old.users.is_empty() && old.api_listen.is_empty());
+        assert_eq!(old.lan_peers, LanPeers::Auto);
+
+        let rc = cfg
+            .resolve_with(|_| Some("192.168.1.5".parse().unwrap()))
+            .unwrap();
+        assert_eq!(
+            rc.users,
+            [
+                ("phone".to_owned(), "pw-1".to_owned()),
+                ("laptop".to_owned(), "pw:2 with spaces".to_owned())
+            ]
+        );
+        assert_eq!(rc.lan_peers, LanPeers::Deny);
+        let api = rc.api.expect("the API is on");
+        assert_eq!(api.listen.port(), 3480);
+        assert_eq!(api.token, None);
+
+        // Two users can't share a name, not even with the main one.
+        cfg.users.push(user("phone", "x"));
+        assert_eq!(cfg.validate().unwrap_err().field, Field::Users);
+        cfg.users.pop();
+        cfg.users.push(user(&cfg.username.clone(), "x"));
+        assert_eq!(cfg.validate().unwrap_err().field, Field::Users);
+        cfg.users.pop();
+        cfg.users.push(user("tablet", ""));
+        assert_eq!(cfg.validate().unwrap_err().field, Field::Users);
+        cfg.users.pop();
+        assert!(cfg.validate().is_ok());
+
+        // Away from this computer, the API needs a token.
+        cfg.api_listen = "0.0.0.0:3480".into();
+        assert_eq!(cfg.validate().unwrap_err().field, Field::Api);
+        cfg.api_token = "a-long-token".into();
+        assert_eq!(
+            cfg.resolve_with(|_| Some("192.168.1.5".parse().unwrap()))
+                .unwrap()
+                .api
+                .unwrap()
+                .token
+                .as_deref(),
+            Some("a-long-token")
+        );
+        cfg.api_listen = "not an address".into();
+        assert_eq!(cfg.validate().unwrap_err().field, Field::Api);
+    }
+
+    #[test]
+    fn automatic_addresses_cover_every_network() {
+        let local = |interface: &str, ip: &str| LocalAddress {
+            interface: interface.into(),
+            ip: ip.parse().unwrap(),
+            is_virtual: false,
+            prefix: 24,
+        };
+        let book = || {
+            AddressBook::new(
+                "192.168.43.1".parse().unwrap(),
+                vec![local("ap0", "192.168.43.1"), local("wlan0", "192.168.1.23")],
+            )
+        };
+        let rc = Config::default()
+            .resolve_with_book(|_| Some(book()))
+            .unwrap();
+        assert!(rc.relay_ip_auto);
+        assert_eq!(rc.address_book(), book());
+        assert_eq!(rc.extra_ips, ["192.168.1.23".parse::<IpAddr>().unwrap()]);
+
+        // A chosen address is the only one, for everybody.
+        for cfg in [
+            Config {
+                public_ip: "203.0.113.9".into(),
+                ..Config::default()
+            },
+            Config {
+                listen_address: "192.168.1.23".into(),
+                ..Config::default()
+            },
+        ] {
+            let rc = cfg.resolve_with_book(|_| Some(book())).unwrap();
+            assert!(!rc.relay_ip_auto);
+            assert!(rc.extra_ips.is_empty() && rc.local_nets.is_empty());
+        }
     }
 
     #[test]

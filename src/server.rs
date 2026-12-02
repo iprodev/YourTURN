@@ -1,109 +1,63 @@
 //! TURN server lifecycle: start, live statistics and a clean stop that
 //! releases the listening port before returning.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _};
 use async_trait::async_trait;
-use rand::Rng as _;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use turn::allocation::five_tuple::FiveTuple;
 use turn::allocation::AllocationInfo;
 use turn::relay::RelayAddressGenerator;
 use turn::server::config::{ConnConfig, ServerConfig};
 use turn::server::Server;
 use webrtc_util::Conn;
 
+use crate::api::ApiServer;
 use crate::auth::Authenticator;
 use crate::config::RuntimeConfig;
 use crate::info::ServerInfo;
+use crate::logging::printable;
+use crate::net::AddressBook;
+use crate::relay::{Listener, PeerRules, Relays, Sessions};
 use crate::stream::{self, StreamConn};
 
-/// How often allocation statistics are refreshed.
-const STATS_INTERVAL: Duration = Duration::from_secs(1);
+pub use crate::relay::{SessionInfo, Stats, Transport};
+
+/// How often sessions without a user name are looked up again.
+const MONITOR_INTERVAL: Duration = Duration::from_secs(1);
+/// How soon after a session opened the library is asked for its user: it
+/// needs a moment to file the session, and many may open at once.
+const NAMING_DELAY: Duration = Duration::from_millis(100);
 /// Upper bound for waiting until the OS has released the listening socket.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Live counters, updated about once per second.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Stats {
-    /// Allocations (relay sessions) currently open.
-    pub active_allocations: usize,
-    /// Allocations created since start.
-    pub total_allocations: u64,
-    /// Bytes relayed since start, in both directions (closed + currently
-    /// open allocations).
-    pub relayed_bytes: u64,
-}
-
-#[derive(Default)]
-struct StatsState {
-    stats: Stats,
-    closed_bytes: u64,
-    /// Open allocations already counted in `total_allocations`.
-    counted: HashSet<FiveTuple>,
-    /// Allocations closed since the monitor's last tick. A snapshot taken
-    /// just before they closed must not count them again.
-    recently_closed: HashSet<FiveTuple>,
-    /// Traffic of the open relay sockets, by relay address.
-    open_relays: HashMap<SocketAddr, Arc<RelayTraffic>>,
-    /// Relay sockets of allocations that are closing, oldest first. Their
-    /// close notification takes them out.
-    closing_relays: VecDeque<(SocketAddr, Arc<RelayTraffic>)>,
-}
-
-type SharedStats = Arc<Mutex<StatsState>>;
-
-/// Payload bytes one allocation's relay socket exchanged with its peers.
-///
-/// The TURN library only counts what clients send, so a session that mostly
-/// receives (the downloading side of a transfer) would look idle. Counting at
-/// the relay socket covers both directions without touching the engine.
-#[derive(Debug, Default)]
-struct RelayTraffic {
-    /// From the client device out to its peers.
-    sent: AtomicU64,
-    /// From peers in to the client device.
-    received: AtomicU64,
-}
-
-impl RelayTraffic {
-    fn sent(&self) -> u64 {
-        self.sent.load(Ordering::Relaxed)
-    }
-
-    fn received(&self) -> u64 {
-        self.received.load(Ordering::Relaxed)
-    }
-
-    fn total(&self) -> u64 {
-        self.sent() + self.received()
-    }
-}
+type SharedInfo = Arc<RwLock<Arc<ServerInfo>>>;
 
 /// A running TURN server.
 pub struct TurnServer {
     server: Arc<Server>,
     socket: Weak<UdpSocket>,
     /// TCP and TLS listeners.
-    streams: Vec<Arc<StreamConn>>,
-    info: Arc<ServerInfo>,
-    stats: SharedStats,
+    streams: Arc<[Arc<StreamConn>]>,
+    info: SharedInfo,
+    /// The addresses relays are announced on.
+    addresses: Arc<RwLock<AddressBook>>,
+    sessions: Arc<Sessions>,
     started: Instant,
     monitor: JoinHandle<()>,
     close_listener: JoinHandle<()>,
+    api: Option<ApiServer>,
 }
 
 impl TurnServer {
     /// Binds the UDP port (and the TCP/TLS ports, if on) and starts serving
     /// STUN and TURN requests.
     pub async fn start(cfg: &RuntimeConfig) -> anyhow::Result<Self> {
+        let open_files = raise_open_file_limit();
         let bind_addr = SocketAddr::new(cfg.listen_ip, cfg.port);
         let socket = UdpSocket::bind(bind_addr)
             .await
@@ -112,16 +66,27 @@ impl TurnServer {
         let socket = Arc::new(socket);
         let socket_ref = Arc::downgrade(&socket);
 
-        let stats: SharedStats = Arc::default();
-        let relays = || -> Box<dyn RelayAddressGenerator + Send + Sync> {
-            Box::new(CountingRelays {
-                inner: PortRelays::new(cfg),
-                stats: Arc::clone(&stats),
+        let sessions = Arc::new(Sessions::default());
+        let addresses = Arc::new(RwLock::new(cfg.address_book()));
+        let relays = |listener: &Arc<Listener>| -> Box<dyn RelayAddressGenerator + Send + Sync> {
+            Box::new(Relays {
+                listener: Arc::clone(listener),
+                sessions: Arc::clone(&sessions),
+                bind_ip: cfg.listen_ip,
+                addresses: Arc::clone(&addresses),
+                ports: cfg.relay_ports,
+                rules: PeerRules {
+                    lan_peers: cfg.lan_peers,
+                },
             })
         };
+        let udp = Listener::new(0, Transport::Udp);
         let mut conn_configs = vec![ConnConfig {
-            conn: socket,
-            relay_addr_generator: relays(),
+            relay_addr_generator: relays(&udp),
+            conn: Arc::new(UdpListener {
+                socket,
+                listener: udp,
+            }),
         }];
 
         // TURN over TCP on the same port, and over TLS on its own port.
@@ -134,23 +99,50 @@ impl TurnServer {
             let acceptor = stream::load_tls(&tls.cert, &tls.key)?;
             listeners.push((SocketAddr::new(cfg.listen_ip, tls.port), Some(acceptor)));
         }
+        let limits = stream::Limits::for_open_files(open_files);
         for (addr, tls) in listeners {
-            let protocol = if tls.is_some() { "TLS" } else { "TCP" };
-            let listener = TcpListener::bind(addr)
+            let transport = if tls.is_some() {
+                Transport::Tls
+            } else {
+                Transport::Tcp
+            };
+            let tcp = TcpListener::bind(addr)
                 .await
-                .map_err(|e| bind_error(e, addr, protocol))?;
-            let conn = Arc::new(StreamConn::new(listener, tls)?);
+                .map_err(|e| bind_error(e, addr, transport.as_str()))?;
+            let listener = Listener::new(conn_configs.len(), transport);
+            let conn = Arc::new(StreamConn::new(
+                tcp,
+                tls,
+                Arc::clone(&listener),
+                Arc::clone(&sessions),
+                limits,
+            )?);
             conn_configs.push(ConnConfig {
                 conn: Arc::clone(&conn) as Arc<dyn Conn + Send + Sync>,
-                relay_addr_generator: relays(),
+                relay_addr_generator: relays(&listener),
             });
             streams.push(conn);
         }
+        let streams: Arc<[Arc<StreamConn>]> = streams.into();
 
-        let auth = Authenticator::new(
-            [(cfg.username.clone(), cfg.password.clone())],
-            cfg.shared_secret.clone(),
-        )?;
+        let users = std::iter::once((cfg.username.clone(), cfg.password.clone()))
+            .chain(cfg.users.iter().cloned());
+        let auth = Authenticator::new(users, cfg.shared_secret.clone())?;
+
+        let info: SharedInfo = Arc::new(RwLock::new(Arc::new(ServerInfo::new(cfg, local_addr))));
+        let started = Instant::now();
+        let stats = StatsHandle {
+            sessions: Arc::clone(&sessions),
+            streams: Arc::clone(&streams),
+        };
+        // Before the TURN server, so nothing has to be undone if its port
+        // is taken.
+        let api = match &cfg.api {
+            Some(settings) => {
+                Some(ApiServer::start(settings, stats, Arc::clone(&info), started).await?)
+            }
+            None => None,
+        };
 
         let (close_tx, close_rx) = mpsc::channel(64);
         let server = Server::new(ServerConfig {
@@ -164,10 +156,9 @@ impl TurnServer {
         .context("could not start the TURN server")?;
         let server = Arc::new(server);
 
-        let monitor = tokio::spawn(monitor_allocations(Arc::clone(&server), Arc::clone(&stats)));
-        let close_listener = tokio::spawn(listen_for_closed(close_rx, Arc::clone(&stats)));
+        let monitor = tokio::spawn(name_sessions(Arc::clone(&server), Arc::clone(&sessions)));
+        let close_listener = tokio::spawn(listen_for_closed(close_rx, Arc::clone(&sessions)));
 
-        let info = Arc::new(ServerInfo::new(cfg, local_addr));
         let mut transports = String::from("UDP");
         if cfg.tcp {
             transports.push_str(" and TCP");
@@ -184,31 +175,55 @@ impl TurnServer {
                 ""
             }
         );
+        if !cfg.extra_ips.is_empty() {
+            log::info!(
+                "Also serving this device's other networks: {}",
+                join_ips(&cfg.extra_ips)
+            );
+        }
+        if !cfg.users.is_empty() {
+            log::info!("{} users can sign in", cfg.users.len() + 1);
+        }
 
         Ok(Self {
             server,
             socket: socket_ref,
             streams,
             info,
-            stats,
-            started: Instant::now(),
+            addresses,
+            sessions,
+            started,
             monitor,
             close_listener,
+            api,
         })
     }
 
     /// Connection details for clients.
     pub fn info(&self) -> Arc<ServerInfo> {
-        Arc::clone(&self.info)
+        Arc::clone(&self.info.read().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// A handle that keeps reporting fresh statistics while the server runs.
     pub fn stats_handle(&self) -> StatsHandle {
-        StatsHandle(Arc::clone(&self.stats))
+        StatsHandle {
+            sessions: Arc::clone(&self.sessions),
+            streams: Arc::clone(&self.streams),
+        }
     }
 
     pub fn stats(&self) -> Stats {
-        self.stats_handle().get()
+        self.sessions.stats()
+    }
+
+    /// The open relay sessions, oldest first.
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        self.sessions.list()
+    }
+
+    /// Ends a session by its number. Its device can connect again.
+    pub fn disconnect(&self, id: u64) -> bool {
+        self.sessions.disconnect(id)
     }
 
     pub fn uptime(&self) -> Duration {
@@ -217,7 +232,35 @@ impl TurnServer {
 
     /// The address the server is actually bound to.
     pub fn local_addr(&self) -> SocketAddr {
-        self.info.listen_addr
+        self.info().listen_addr
+    }
+
+    /// Where the control API listens, if it is on.
+    pub fn api_addr(&self) -> Option<SocketAddr> {
+        self.api.as_ref().map(ApiServer::local_addr)
+    }
+
+    /// Announces other addresses from now on, without a restart: this
+    /// device moved to another network, or joined a second one. Open
+    /// sessions keep the address they got. Returns whether the announced
+    /// addresses changed.
+    pub fn set_addresses(&self, book: AddressBook) -> bool {
+        let mut current = self.addresses.write().unwrap_or_else(|p| p.into_inner());
+        if *current == book {
+            return false;
+        }
+        let changed = current.announced() != book.announced();
+        *current = book.clone();
+        drop(current);
+        if changed {
+            let mut info = self.info.write().unwrap_or_else(|p| p.into_inner());
+            *info = Arc::new(info.with_addresses(&book));
+            log::info!(
+                "The network changed: the relay address is now {}",
+                join_ips(&book.announced())
+            );
+        }
+        changed
     }
 
     /// Closes every allocation and the listening socket, and waits until the
@@ -227,16 +270,20 @@ impl TurnServer {
             server,
             socket,
             streams,
-            stats,
+            sessions,
             started,
             monitor,
             close_listener,
+            api,
             ..
         } = self;
 
         // The monitor holds a reference to the server; stop it first.
         monitor.abort();
         let _ = monitor.await;
+        if let Some(api) = api {
+            api.stop().await;
+        }
 
         server
             .close()
@@ -244,7 +291,7 @@ impl TurnServer {
             .context("error while closing the TURN server")?;
         drop(server);
         // Closes the TCP/TLS listeners and waits until their ports are free.
-        for conn in streams {
+        for conn in streams.iter() {
             conn.shutdown().await;
         }
 
@@ -268,17 +315,9 @@ impl TurnServer {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        // Every allocation is closed now, so all traffic is in `closed_bytes`.
-        let s = match stats.lock() {
-            Ok(mut state) => {
-                state.stats.active_allocations = 0;
-                state.stats.relayed_bytes = state.closed_bytes;
-                state.stats
-            }
-            Err(_) => Stats::default(),
-        };
+        let s = sessions.stats();
         log::info!(
-            "TURN server stopped after {} ({} allocation{}, {} relayed)",
+            "TURN server stopped after {} ({} session{}, {} relayed)",
             format_duration(started.elapsed()),
             s.total_allocations,
             if s.total_allocations == 1 { "" } else { "s" },
@@ -288,268 +327,176 @@ impl TurnServer {
     }
 }
 
-/// Cheap, cloneable access to live statistics.
+fn join_ips(ips: &[std::net::IpAddr]) -> String {
+    ips.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Every connection and every session is an open file to the system, and
+/// many systems allow a process only 1024 of them. Raises that limit as far
+/// as the system permits; returns the limit now in force, if it has one.
+fn raise_open_file_limit() -> Option<u64> {
+    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if cfg!(unix) {
+            rlimit::increase_nofile_limit(u64::MAX).ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// Cheap, cloneable access to the live state of a running server.
 #[derive(Clone)]
-pub struct StatsHandle(SharedStats);
+pub struct StatsHandle {
+    sessions: Arc<Sessions>,
+    streams: Arc<[Arc<StreamConn>]>,
+}
 
 impl StatsHandle {
     pub fn get(&self) -> Stats {
-        self.0.lock().map(|s| s.stats).unwrap_or_default()
+        self.sessions.stats()
+    }
+
+    /// The open relay sessions, oldest first.
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        self.sessions.list()
+    }
+
+    /// Ends a session by its number. Its device can connect again.
+    pub fn disconnect(&self, id: u64) -> bool {
+        self.sessions.disconnect(id)
+    }
+
+    /// Open TCP and TLS connections.
+    pub fn connections(&self) -> usize {
+        self.streams.iter().map(|s| s.connections()).sum()
+    }
+
+    /// TCP and TLS connections turned away since start, because too many
+    /// were open at once.
+    pub fn refused_connections(&self) -> u64 {
+        self.streams.iter().map(|s| s.refused()).sum()
     }
 }
 
-/// Polls the server for its allocations, logs new ones and updates counters.
-async fn monitor_allocations(server: Arc<Server>, stats: SharedStats) {
-    let mut interval = tokio::time::interval(STATS_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        interval.tick().await;
-        let Ok(allocations) = server.get_allocations_info(None).await else {
-            return; // server closed
-        };
-
-        let Ok(mut state) = stats.lock() else {
-            return;
-        };
-        // A relay socket dropped without being closed belonged to an
-        // allocation that failed to start.
-        state.open_relays.retain(|_, t| Arc::strong_count(t) > 1);
-        let active_bytes: u64 = state
-            .open_relays
-            .values()
-            .chain(state.closing_relays.iter().map(|(_, t)| t))
-            .map(|t| t.total())
-            .sum();
-        for (tuple, info) in &allocations {
-            if state.recently_closed.contains(tuple) || !state.counted.insert(*tuple) {
-                continue;
-            }
-            state.stats.total_allocations += 1;
-            log::info!(
-                "New relay session: user \"{}\" from {} -> relay {}",
-                info.username,
-                tuple.src_addr,
-                info.relay_addr
-            );
-        }
-        state.recently_closed.clear();
-        state.stats.active_allocations = allocations.len();
-        state.stats.relayed_bytes = state.closed_bytes + active_bytes;
-    }
-}
-
-/// Logs closed allocations and adds their traffic to the totals.
-async fn listen_for_closed(mut rx: mpsc::Receiver<AllocationInfo>, stats: SharedStats) {
-    while let Some(info) = rx.recv().await {
-        let Ok(mut state) = stats.lock() else {
-            return;
-        };
-        // An allocation closes its relay socket right before notifying, and
-        // notifications arrive in order, so the oldest entry for this address
-        // is this allocation's even if a new one already reuses the port.
-        let traffic = state
-            .closing_relays
-            .iter()
-            .position(|(addr, _)| *addr == info.relay_addr)
-            .and_then(|i| state.closing_relays.remove(i))
-            .map(|(_, t)| t);
-        let (sent, received) = traffic.map_or((0, 0), |t| (t.sent(), t.received()));
-        log::info!(
-            "Relay session closed: user \"{}\" from {} (sent {}, received {})",
-            info.username,
-            info.five_tuple.src_addr,
-            format_bytes(sent),
-            format_bytes(received)
-        );
-        // Sessions shorter than one monitor tick were never seen open.
-        if !state.counted.remove(&info.five_tuple) {
-            state.stats.total_allocations += 1;
-        }
-        state.recently_closed.insert(info.five_tuple);
-        // The monitor folds this into `relayed_bytes` on its next tick.
-        state.closed_bytes += sent + received;
-    }
-}
-
-/// Opens relay sockets on the listen address, within the relay port range.
-///
-/// The library's range generator tries a handful of random ports and gives
-/// up, so a small, nearly full range failed although ports were free. This
-/// one starts at a random port and then tries every port in the range.
-struct PortRelays {
-    /// Relay sockets bind to the address the server listens on.
-    bind_ip: IpAddr,
-    /// The address clients see.
-    relay_ip: IpAddr,
-    ports: Option<(u16, u16)>,
-}
-
-impl PortRelays {
-    fn new(cfg: &RuntimeConfig) -> Self {
-        Self {
-            bind_ip: cfg.listen_ip,
-            relay_ip: cfg.relay_ip,
-            ports: cfg.relay_ports,
-        }
-    }
-
-    async fn bind(&self, port: u16) -> std::io::Result<UdpSocket> {
-        UdpSocket::bind(SocketAddr::new(self.bind_ip, port)).await
-    }
-
-    /// Binds a free port of `min..=max`, starting at a random one.
-    async fn bind_in_range(&self, min: u16, max: u16) -> Result<UdpSocket, turn::Error> {
-        let count = u32::from(max - min) + 1;
-        let start = rand::rng().random_range(0..count);
-        for i in 0..count {
-            let port = min + ((start + i) % count) as u16;
-            if let Ok(socket) = self.bind(port).await {
-                return Ok(socket);
-            }
-        }
-        Err(turn::Error::ErrMaxRetriesExceeded)
-    }
+/// The UDP socket clients talk to.
+struct UdpListener {
+    socket: Arc<UdpSocket>,
+    listener: Arc<Listener>,
 }
 
 #[async_trait]
-impl RelayAddressGenerator for PortRelays {
-    fn validate(&self) -> Result<(), turn::Error> {
-        Ok(())
-    }
-
-    fn supports_family(&self, use_ipv4: bool) -> bool {
-        self.relay_ip.is_ipv4() == use_ipv4
-    }
-
-    async fn allocate_conn(
-        &self,
-        use_ipv4: bool,
-        requested_port: u16,
-    ) -> Result<(Arc<dyn Conn + Send + Sync>, SocketAddr), turn::Error> {
-        if !self.supports_family(use_ipv4) {
-            return Err(turn::Error::ErrInvalidRequestedFamilyValue);
-        }
-        let socket = match (self.ports, requested_port) {
-            (Some((min, max)), port) if port != 0 && !(min..=max).contains(&port) => {
-                return Err(turn::Error::Other(
-                    "requested relay port is outside the configured range".into(),
-                ))
-            }
-            (_, port) if port != 0 => self.bind(port).await?,
-            (Some((min, max)), _) => self.bind_in_range(min, max).await?,
-            (None, _) => self.bind(0).await?,
-        };
-        let relay_addr = SocketAddr::new(self.relay_ip, socket.local_addr()?.port());
-        Ok((Arc::new(socket), relay_addr))
-    }
-}
-
-/// Wraps the relay address generator so every relay socket counts its traffic.
-struct CountingRelays {
-    inner: PortRelays,
-    stats: SharedStats,
-}
-
-#[async_trait]
-impl RelayAddressGenerator for CountingRelays {
-    fn validate(&self) -> Result<(), turn::Error> {
-        self.inner.validate()
-    }
-
-    fn supports_family(&self, use_ipv4: bool) -> bool {
-        self.inner.supports_family(use_ipv4)
-    }
-
-    async fn allocate_conn(
-        &self,
-        use_ipv4: bool,
-        requested_port: u16,
-    ) -> Result<(Arc<dyn Conn + Send + Sync>, SocketAddr), turn::Error> {
-        let (inner, relay_addr) = self.inner.allocate_conn(use_ipv4, requested_port).await?;
-        let traffic = Arc::new(RelayTraffic::default());
-        if let Ok(mut state) = self.stats.lock() {
-            state.open_relays.insert(relay_addr, Arc::clone(&traffic));
-        }
-        let conn = CountingConn {
-            inner,
-            relay_addr,
-            traffic,
-            stats: Arc::clone(&self.stats),
-        };
-        Ok((Arc::new(conn), relay_addr))
-    }
-}
-
-/// A relay socket that counts the payload bytes it sends and receives.
-struct CountingConn {
-    inner: Arc<dyn Conn + Send + Sync>,
-    relay_addr: SocketAddr,
-    traffic: Arc<RelayTraffic>,
-    stats: SharedStats,
-}
-
-impl CountingConn {
-    fn sent(&self, n: usize) -> usize {
-        self.traffic.sent.fetch_add(n as u64, Ordering::Relaxed);
-        n
-    }
-
-    fn received(&self, n: usize) -> usize {
-        self.traffic.received.fetch_add(n as u64, Ordering::Relaxed);
-        n
-    }
-}
-
-#[async_trait]
-impl Conn for CountingConn {
-    async fn connect(&self, addr: SocketAddr) -> webrtc_util::Result<()> {
-        self.inner.connect(addr).await
+impl Conn for UdpListener {
+    async fn connect(&self, _addr: SocketAddr) -> webrtc_util::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
     }
 
     async fn recv(&self, buf: &mut [u8]) -> webrtc_util::Result<usize> {
-        Ok(self.received(self.inner.recv(buf).await?))
+        Ok(self.recv_from(buf).await?.0)
     }
 
+    /// Never fails: an error would stop the library from serving UDP
+    /// altogether, and what a UDP socket reports here are passing things
+    /// (on Windows, that an earlier reply could not be delivered).
     async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
-        let (n, from) = self.inner.recv_from(buf).await?;
-        Ok((self.received(n), from))
+        let mut errors = 0u32;
+        loop {
+            match self.socket.recv_from(buf).await {
+                Ok((n, from)) => {
+                    // The library handles this message before it asks for
+                    // the next.
+                    self.listener.handling(from, None);
+                    return Ok((n, from));
+                }
+                Err(e) => {
+                    errors += 1;
+                    log::debug!("UDP receive error: {e}");
+                    if errors > 8 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
     }
 
-    async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
-        Ok(self.sent(self.inner.send(buf).await?))
+    async fn send(&self, _buf: &[u8]) -> webrtc_util::Result<usize> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
     }
 
+    /// A reply that can't be delivered is lost, as UDP packets are.
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
-        Ok(self.sent(self.inner.send_to(buf, target).await?))
+        let _ = self.socket.send_to(buf, target).await;
+        Ok(buf.len())
     }
 
     fn local_addr(&self) -> webrtc_util::Result<SocketAddr> {
-        self.inner.local_addr()
+        Ok(self.socket.local_addr()?)
     }
 
     fn remote_addr(&self) -> Option<SocketAddr> {
-        self.inner.remote_addr()
+        None
     }
 
-    /// Called by the allocation right before its close notification.
+    /// Does nothing: the library calls this whenever one session ends. The
+    /// socket closes when the server is dropped.
     async fn close(&self) -> webrtc_util::Result<()> {
-        if let Ok(mut state) = self.stats.lock() {
-            let ours = state
-                .open_relays
-                .get(&self.relay_addr)
-                .is_some_and(|t| Arc::ptr_eq(t, &self.traffic));
-            if ours {
-                state.open_relays.remove(&self.relay_addr);
-                state
-                    .closing_relays
-                    .push_back((self.relay_addr, Arc::clone(&self.traffic)));
-            }
-        }
-        self.inner.close().await
+        Ok(())
     }
 
     fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
         self
+    }
+}
+
+/// The library knows the user of every session; ask it about new ones and
+/// announce them in the log.
+async fn name_sessions(server: Arc<Server>, sessions: Arc<Sessions>) {
+    let mut interval = tokio::time::interval(MONITOR_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            () = sessions.opened() => tokio::time::sleep(NAMING_DELAY).await,
+        }
+        if !sessions.has_unnamed() {
+            continue;
+        }
+        let Ok(allocations) = server.get_allocations_info(None).await else {
+            return; // server closed
+        };
+        for info in allocations.values() {
+            if let Some(session) = sessions.set_user(info.relay_addr, &info.username) {
+                log::info!(
+                    "New relay session #{}: user \"{}\" from {} ({}) -> relay {}",
+                    session.id,
+                    printable(&info.username),
+                    session.client,
+                    session.transport.as_str(),
+                    session.relay_addr
+                );
+            }
+        }
+    }
+}
+
+/// Logs the sessions the library closed: released by their client, or
+/// expired.
+async fn listen_for_closed(mut rx: mpsc::Receiver<AllocationInfo>, sessions: Arc<Sessions>) {
+    while let Some(info) = rx.recv().await {
+        // Relay sockets that never carried a session are not in the books.
+        if let Some(closed) = sessions.finish(info.relay_addr) {
+            log::info!(
+                "Relay session closed: user \"{}\" from {} ({}) (sent {}, received {})",
+                printable(&info.username),
+                closed.client,
+                closed.transport.as_str(),
+                format_bytes(closed.sent),
+                format_bytes(closed.received)
+            );
+        }
     }
 }
 
