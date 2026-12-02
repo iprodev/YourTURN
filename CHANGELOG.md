@@ -7,6 +7,9 @@ project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Windows on ARM: releases carry `yourturn-windows-arm64.exe`,
+  `yourturn-cli-windows-arm64.exe` and `yourturn-<version>-windows-arm64.zip`,
+  built and tested on an ARM machine. CI runs the tests there too.
 - Releases also carry the Windows programs as plain `.exe` files
   (`yourturn-windows-amd64.exe`, `yourturn-cli-windows-amd64.exe`) and the
   macOS app as a disk image (`yourturn-macos-universal.dmg`), next to the

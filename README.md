@@ -53,6 +53,7 @@ Get the latest build from the **[Releases page](https://github.com/iprodev/YourT
 | Windows 10/11 (64-bit) | [`yourturn-windows-amd64.exe`](https://github.com/iprodev/YourTURN/releases/latest/download/yourturn-windows-amd64.exe) | Download and double-click; nothing to install |
 | Windows, command line | `yourturn-cli-windows-amd64.exe` | The same program for terminals, scripts and services |
 | Windows, both in a zip | `yourturn-<version>-windows-x86_64.zip` | Unzip, double-click **YourTURN.exe** |
+| Windows 11 on ARM (Snapdragon, Surface Pro X) | [`yourturn-windows-arm64.exe`](https://github.com/iprodev/YourTURN/releases/latest/download/yourturn-windows-arm64.exe), `yourturn-cli-windows-arm64.exe`, `yourturn-<version>-windows-arm64.zip` | The same, built for ARM processors |
 | macOS 11+ (Apple Silicon & Intel) | [`yourturn-macos-universal.dmg`](https://github.com/iprodev/YourTURN/releases/latest/download/yourturn-macos-universal.dmg) | Open it, drag **YourTURN** to Applications |
 | macOS, as a zip | `yourturn-<version>-macos-universal.zip` | Unzip, move **YourTURN.app** to Applications, open it |
 | Linux desktop (x86_64 / ARM64) | `yourturn-<version>-linux-<arch>.tar.gz` | Extract, run `./yourturn` (or `./install.sh` for a menu entry) |
@@ -172,7 +173,7 @@ yourturn start --api 127.0.0.1:3480              # then: yourturn sessions
 
 With an auto-detected address, `yourturn start` follows network changes like the app: it keeps running, announces the new address and prints the new connection details.
 
-**Windows note:** `YourTURN.exe` is a windowed program, so a terminal does not wait for it to finish. For scripts, services and terminals use **`yourturn-cli-windows-amd64.exe`** (`yourturn-cli.exe` in the zip) — identical features, but a regular console program.
+**Windows note:** `YourTURN.exe` is a windowed program, so a terminal does not wait for it to finish. For scripts, services and terminals use **`yourturn-cli-windows-amd64.exe`** (or `-arm64`; `yourturn-cli.exe` in the zip) — identical features, but a regular console program.
 
 ## Use with yourfile.here
 

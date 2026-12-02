@@ -50,6 +50,12 @@ jobs:
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            arch: amd64
+          # Built on an ARM machine, so the smoke test runs the real program.
+          - name: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: arm64
           - name: linux-x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -139,8 +145,8 @@ jobs:
               # The programs themselves too, to download and run directly.
               # No version in the names, so links to the latest release
               # stay the same.
-              cp "$BIN/yourturn.exe" dist/yourturn-windows-amd64.exe
-              cp "$BIN/yourturn-cli.exe" dist/yourturn-cli-windows-amd64.exe
+              cp "$BIN/yourturn.exe" "dist/yourturn-windows-${{ matrix.arch }}.exe"
+              cp "$BIN/yourturn-cli.exe" "dist/yourturn-cli-windows-${{ matrix.arch }}.exe"
               ;;
             macos-*)
               APP="$OUT/YourTURN.app"
@@ -441,6 +447,9 @@ jobs:
           | Windows 10/11 (64-bit), the app | \`yourturn-windows-amd64.exe\` |
           | Windows, command line | \`yourturn-cli-windows-amd64.exe\` |
           | Windows, both in a zip | \`yourturn-${VERSION}-windows-x86_64.zip\` |
+          | Windows 11 on ARM (Snapdragon, Surface Pro X), the app | \`yourturn-windows-arm64.exe\` |
+          | Windows on ARM, command line | \`yourturn-cli-windows-arm64.exe\` |
+          | Windows on ARM, both in a zip | \`yourturn-${VERSION}-windows-arm64.zip\` |
           | macOS 11+ (Apple Silicon & Intel) | \`yourturn-macos-universal.dmg\` |
           | macOS, as a zip | \`yourturn-${VERSION}-macos-universal.zip\` |
           | Linux desktop (x86_64) | \`yourturn-${VERSION}-linux-x86_64.tar.gz\` |

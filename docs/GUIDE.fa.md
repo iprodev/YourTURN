@@ -382,7 +382,7 @@ cargo clippy --all-targets --no-default-features -- -D warnings
 
 ### CI
 
-با هر push به شاخهٔ `main` و هر Pull Request، فایل `.github/workflows/ci.yml` روی ویندوز، لینوکس و macOS اجرا می‌شود: فرمت، Clippy، همهٔ تست‌ها، ساخت release و یک smoke test روی فایل نهایی. یک job جدا هم APK اندروید را می‌سازد و در بخش Artifacts همان اجرا می‌گذارد تا بتوانید روی گوشی امتحانش کنید.
+با هر push به شاخهٔ `main` و هر Pull Request، فایل `.github/workflows/ci.yml` روی ویندوز (x64 و ARM)، لینوکس و macOS اجرا می‌شود: فرمت، Clippy، همهٔ تست‌ها، ساخت release و یک smoke test روی فایل نهایی. یک job جدا هم APK اندروید را می‌سازد و در بخش Artifacts همان اجرا می‌گذارد تا بتوانید روی گوشی امتحانش کنید.
 
 ---
 
@@ -398,6 +398,7 @@ cargo clippy --all-targets --no-default-features -- -D warnings
    | `yourturn-windows-amd64.exe` | ویندوز ۱۰ و ۱۱: خودِ برنامه، دانلود و اجرای مستقیم (نام فایل نسخه ندارد تا لینک `latest/download` ثابت بماند) |
    | `yourturn-cli-windows-amd64.exe` | ویندوز: نسخهٔ خط فرمان |
    | `yourturn-X.Y.Z-windows-x86_64.zip` | ویندوز: هر دو برنامه (`YourTURN.exe` و `yourturn-cli.exe`) به‌همراه راهنما |
+   | `yourturn-windows-arm64.exe`، `yourturn-cli-windows-arm64.exe`، `yourturn-X.Y.Z-windows-arm64.zip` | همان سه فایل برای ویندوز ۱۱ روی پردازندهٔ ARM (لپ‌تاپ‌های Snapdragon، Surface Pro X) |
    | `yourturn-macos-universal.dmg` | macOS 11 به بعد، Apple Silicon و Intel: باز کنید و YourTURN را به Applications بکشید |
    | `yourturn-X.Y.Z-macos-universal.zip` | macOS: همان `YourTURN.app` در zip |
    | `yourturn-X.Y.Z-linux-x86_64.tar.gz` | لینوکس دسکتاپ ۶۴ بیتی (به‌همراه `install.sh`) |
