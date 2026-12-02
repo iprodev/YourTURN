@@ -395,8 +395,11 @@ cargo clippy --all-targets --no-default-features -- -D warnings
 
    | فایل | سیستم |
    |---|---|
-   | `yourturn-X.Y.Z-windows-x86_64.zip` | ویندوز ۱۰ و ۱۱ (شامل `YourTURN.exe` و `yourturn-cli.exe`) |
-   | `yourturn-X.Y.Z-macos-universal.zip` | macOS 11 به بعد، Apple Silicon و Intel (شامل `YourTURN.app`) |
+   | `yourturn-windows-amd64.exe` | ویندوز ۱۰ و ۱۱: خودِ برنامه، دانلود و اجرای مستقیم (نام فایل نسخه ندارد تا لینک `latest/download` ثابت بماند) |
+   | `yourturn-cli-windows-amd64.exe` | ویندوز: نسخهٔ خط فرمان |
+   | `yourturn-X.Y.Z-windows-x86_64.zip` | ویندوز: هر دو برنامه (`YourTURN.exe` و `yourturn-cli.exe`) به‌همراه راهنما |
+   | `yourturn-macos-universal.dmg` | macOS 11 به بعد، Apple Silicon و Intel: باز کنید و YourTURN را به Applications بکشید |
+   | `yourturn-X.Y.Z-macos-universal.zip` | macOS: همان `YourTURN.app` در zip |
    | `yourturn-X.Y.Z-linux-x86_64.tar.gz` | لینوکس دسکتاپ ۶۴ بیتی (به‌همراه `install.sh`) |
    | `yourturn-X.Y.Z-linux-aarch64.tar.gz` | لینوکس ARM64 |
    | `yourturn-linux-amd64` | خط فرمان لینوکس x86_64: فایل اجرایی استاتیک، بدون GUI (نام فایل نسخه ندارد تا لینک `latest/download` ثابت بماند) |
@@ -459,9 +462,9 @@ git push origin main v0.4.0
 | «UDP/TCP port 3478 is already in use» | برنامهٔ دیگری (مثلاً coturn) از پورت استفاده می‌کند. آن را ببندید یا در Settings پورت دیگری بگذارید. اگر فقط TCP گرفته شده، می‌توانید **Also over TCP** را خاموش کنید. |
 | کلاینت‌های اینترنتی وصل نمی‌شوند | پورت UDP و TCP سرور و بازهٔ پورت‌های relay را در روتر forward کنید، **Public IP** را تنظیم کنید (دکمهٔ Detect) و فایروال را باز کنید. اگر IP عمومی تنظیم شده ولی بازهٔ پورت relay نه، برنامه هشدار می‌دهد: بدون بازه، پورت‌های relay تصادفی‌اند و forward نمی‌شوند. |
 | «could not read the TLS certificate» | مسیر فایل‌های گواهی و کلید را بررسی کنید (فرمت PEM). کاربری که برنامه را اجرا می‌کند باید اجازهٔ خواندن آن‌ها را داشته باشد. |
-| ویندوز: هشدار SmartScreen | روی **More info ← Run anyway** بزنید؛ فایل امضای دیجیتال تجاری ندارد. |
+| ویندوز: هشدار مرورگر یا SmartScreen | فایل امضای دیجیتال تجاری ندارد. در مرورگر **Keep** و در SmartScreen روی **More info ← Run anyway** بزنید. |
 | ویندوز: پیام فایروال | گزینهٔ **Allow access** را بزنید تا دستگاه‌های شبکه بتوانند وصل شوند. |
-| macOS: «cannot be opened» | روی `YourTURN.app` راست‌کلیک ← **Open** ← **Open**، یا: `xattr -dr com.apple.quarantine /Applications/YourTURN.app` |
+| macOS: برنامه باز نمی‌شود («cannot be opened» یا «Not Opened») | برنامه notarize نشده است. یک بار سعی کنید بازش کنید، بعد به **System Settings ← Privacy & Security** بروید و کنار YourTURN روی **Open Anyway** بزنید. در macOS 14 و قبل‌تر: راست‌کلیک روی `YourTURN.app` ← **Open** ← **Open**. یا در Terminal: `xattr -dr com.apple.quarantine /Applications/YourTURN.app` |
 | لینوکس: پنجره باز نمی‌شود (مثلاً روی سرور بدون صفحه‌نمایش) | از `yourturn start` یا فایل خط فرمان (`yourturn-linux-amd64` و…) استفاده کنید. |
 | اندروید: «App not installed» هنگام آپدیت | APK جدید با کلید دیگری امضا شده. Secretهای امضا را تنظیم کنید (بخش ۳-ب) یا نسخهٔ قبلی را حذف و دوباره نصب کنید. |
 | اندروید: سرور بعد از مدتی در پس‌زمینه قطع می‌شود | در Settings دکمهٔ **Allow background use** را بزنید. بعضی گوشی‌ها (شیائومی، هواوی، سامسونگ) تنظیم «اجرای خودکار/مدیریت باتری» جدا هم دارند. |

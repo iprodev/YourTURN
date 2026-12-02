@@ -50,8 +50,11 @@ Get the latest build from the **[Releases page](https://github.com/iprodev/YourT
 
 | System | File | How to run |
 |---|---|---|
-| Windows 10/11 (64-bit) | `yourturn-<version>-windows-x86_64.zip` | Unzip, double-click **YourTURN.exe** |
-| macOS 11+ (Apple Silicon & Intel) | `yourturn-<version>-macos-universal.zip` | Unzip, move **YourTURN.app** to Applications, open it |
+| Windows 10/11 (64-bit) | [`yourturn-windows-amd64.exe`](https://github.com/iprodev/YourTURN/releases/latest/download/yourturn-windows-amd64.exe) | Download and double-click; nothing to install |
+| Windows, command line | `yourturn-cli-windows-amd64.exe` | The same program for terminals, scripts and services |
+| Windows, both in a zip | `yourturn-<version>-windows-x86_64.zip` | Unzip, double-click **YourTURN.exe** |
+| macOS 11+ (Apple Silicon & Intel) | [`yourturn-macos-universal.dmg`](https://github.com/iprodev/YourTURN/releases/latest/download/yourturn-macos-universal.dmg) | Open it, drag **YourTURN** to Applications |
+| macOS, as a zip | `yourturn-<version>-macos-universal.zip` | Unzip, move **YourTURN.app** to Applications, open it |
 | Linux desktop (x86_64 / ARM64) | `yourturn-<version>-linux-<arch>.tar.gz` | Extract, run `./yourturn` (or `./install.sh` for a menu entry) |
 | Linux server, command line only | `yourturn-linux-amd64` (x86_64), `yourturn-linux-arm64` (ARM64), `yourturn-linux-armv7` (32-bit ARM) | One static executable, nothing to extract or install: see [below](#linux-servers) |
 | Linux server, as a service | `install-service.sh` | `curl … \| sudo sh`: see [Running as a Linux service](#running-as-a-linux-service) |
@@ -63,8 +66,8 @@ Get the latest build from the **[Releases page](https://github.com/iprodev/YourT
 Each release also has a `SHA256SUMS.txt` file.
 
 > **First start notes**
-> - **Windows:** SmartScreen may warn about an unknown publisher → *More info* → *Run anyway*. Allow access when Windows Firewall asks.
-> - **macOS:** the app is not notarized. Right-click **YourTURN.app** → *Open* → *Open* (only the first time), or run `xattr -dr com.apple.quarantine /Applications/YourTURN.app`.
+> - **Windows:** the program is not signed with a publisher certificate. The browser may ask whether to keep the download (*Keep*), and SmartScreen may warn about an unknown publisher → *More info* → *Run anyway*. Allow access when Windows Firewall asks.
+> - **macOS:** the app is not notarized, so the first start is blocked. Try to open it once, then go to *System Settings → Privacy & Security* and click **Open Anyway** next to YourTURN. On macOS 14 and earlier, right-click **YourTURN.app** → *Open* → *Open* does the same. Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/YourTURN.app`.
 > - **Linux:** a normal desktop with X11 or Wayland and OpenGL is all that is needed.
 
 ### Linux servers
@@ -169,7 +172,7 @@ yourturn start --api 127.0.0.1:3480              # then: yourturn sessions
 
 With an auto-detected address, `yourturn start` follows network changes like the app: it keeps running, announces the new address and prints the new connection details.
 
-**Windows note:** `YourTURN.exe` is a windowed program, so a terminal does not wait for it to finish. For scripts, services and terminals use **`yourturn-cli.exe`** from the same zip — identical features, but a regular console program.
+**Windows note:** `YourTURN.exe` is a windowed program, so a terminal does not wait for it to finish. For scripts, services and terminals use **`yourturn-cli-windows-amd64.exe`** (`yourturn-cli.exe` in the zip) — identical features, but a regular console program.
 
 ## Use with yourfile.here
 

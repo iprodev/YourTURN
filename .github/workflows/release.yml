@@ -136,6 +136,11 @@ jobs:
               cp "$BIN/yourturn.exe" "$OUT/YourTURN.exe"
               cp "$BIN/yourturn-cli.exe" "$OUT/yourturn-cli.exe"
               (cd dist && 7z a -tzip "$NAME.zip" "$NAME" > /dev/null)
+              # The programs themselves too, to download and run directly.
+              # No version in the names, so links to the latest release
+              # stay the same.
+              cp "$BIN/yourturn.exe" dist/yourturn-windows-amd64.exe
+              cp "$BIN/yourturn-cli.exe" dist/yourturn-cli-windows-amd64.exe
               ;;
             macos-*)
               APP="$OUT/YourTURN.app"
@@ -146,6 +151,29 @@ jobs:
               codesign --force --deep --sign - "$APP"
               cp "$BIN/yourturn" "$OUT/yourturn"
               (cd dist && ditto -c -k --keepParent "$NAME" "$NAME.zip")
+              # A disk image: open it and drag YourTURN to Applications.
+              STAGE="$RUNNER_TEMP/dmg"
+              DMG="dist/yourturn-macos-universal.dmg"
+              mkdir -p "$STAGE"
+              ditto "$APP" "$STAGE/YourTURN.app"
+              ln -s /Applications "$STAGE/Applications"
+              # hdiutil sometimes reports "Resource busy" on CI machines.
+              for attempt in 1 2 3 4 5; do
+                if hdiutil create -volname "YourTURN" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"; then
+                  break
+                fi
+                if [ "$attempt" = 5 ]; then exit 1; fi
+                sleep 5
+              done
+              # It must open, and the app in it must be intact and run.
+              hdiutil verify "$DMG"
+              MOUNT="$RUNNER_TEMP/dmg-mount"
+              hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT"
+              ls -la "$MOUNT"
+              codesign --verify --deep --strict "$MOUNT/YourTURN.app"
+              "$MOUNT/YourTURN.app/Contents/MacOS/yourturn" --version
+              test -L "$MOUNT/Applications"
+              hdiutil detach "$MOUNT"
               ;;
             linux-*)
               cp "$BIN/yourturn" "$OUT/yourturn"
@@ -163,6 +191,8 @@ jobs:
           path: |
             dist/*.zip
             dist/*.tar.gz
+            dist/*.exe
+            dist/*.dmg
           if-no-files-found: error
 
   # The command-line program for Linux servers: one static executable per
@@ -408,8 +438,11 @@ jobs:
 
           | System | File |
           |---|---|
-          | Windows 10/11 (64-bit) | \`yourturn-${VERSION}-windows-x86_64.zip\` |
-          | macOS 11+ (Apple Silicon & Intel) | \`yourturn-${VERSION}-macos-universal.zip\` |
+          | Windows 10/11 (64-bit), the app | \`yourturn-windows-amd64.exe\` |
+          | Windows, command line | \`yourturn-cli-windows-amd64.exe\` |
+          | Windows, both in a zip | \`yourturn-${VERSION}-windows-x86_64.zip\` |
+          | macOS 11+ (Apple Silicon & Intel) | \`yourturn-macos-universal.dmg\` |
+          | macOS, as a zip | \`yourturn-${VERSION}-macos-universal.zip\` |
           | Linux desktop (x86_64) | \`yourturn-${VERSION}-linux-x86_64.tar.gz\` |
           | Linux desktop (ARM64) | \`yourturn-${VERSION}-linux-aarch64.tar.gz\` |
           | Linux command line, x86_64 (static, no GUI) | \`yourturn-linux-amd64\` |
@@ -420,7 +453,7 @@ jobs:
           | Android, 32-bit ARM (older phones) | \`yourturn-${VERSION}-android-armeabi-v7a.apk\` |
           | Android, x86_64 (emulators, Chromebooks) | \`yourturn-${VERSION}-android-x86_64.apk\` |
 
-          Unzip and run — no installation or extra software needed. See the README for details.
+          Download and run — no installation or extra software needed. See the README for the first start on Windows and macOS.
 
           On a Linux server, download the command-line program and run it:
 

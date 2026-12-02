@@ -4,6 +4,19 @@ All notable changes to YourTURN are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Releases also carry the Windows programs as plain `.exe` files
+  (`yourturn-windows-amd64.exe`, `yourturn-cli-windows-amd64.exe`) and the
+  macOS app as a disk image (`yourturn-macos-universal.dmg`), next to the
+  zip archives.
+
+### Changed
+- The first-start notes for macOS describe *System Settings → Privacy &
+  Security → Open Anyway*: since macOS 15 a right-click no longer opens an
+  app that is not notarized.
+
 ## [0.4.0] - 2026-12-02
 
 ### Fixed
