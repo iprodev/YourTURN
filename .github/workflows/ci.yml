@@ -3,7 +3,14 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+    # Text, and the release workflow (which builds everything itself), are
+    # nothing to test.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/release-notes/**"
+      - ".github/workflows/release.yml"
   pull_request:
   workflow_dispatch:
 
@@ -44,12 +51,13 @@ jobs:
         run: cargo test --all-targets
       - name: Test (headless build)
         run: cargo test --all-targets --no-default-features
-      - name: Release build
-        run: cargo build --release
+      # The release workflow makes the optimized programs; a release build
+      # here would only do the same work twice on every push.
       - name: Smoke test
         shell: bash
         run: |
-          BIN=target/release/yourturn-cli
+          cargo build --no-default-features --bin yourturn-cli
+          BIN=target/debug/yourturn-cli
           "$BIN" --version
           "$BIN" info --config "$RUNNER_TEMP/yourturn.toml"
           "$BIN" credentials --secret ci-test-secret --ttl 1h --user ci
