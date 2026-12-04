@@ -15,16 +15,22 @@ name: Release
 #   * pushing a tag like v1.2.3            (git tag v1.2.3 && git push origin v1.2.3)
 #   * publishing a release with a new tag  (GitHub → Releases → Draft a new release)
 #   * running it manually (Actions → Release → Run workflow):
-#       - with a tag name  → (re)builds that tag and updates its release
+#       - with a tag name  → (re)builds that tag and updates its release; a
+#                            tag that does not exist yet is made on the
+#                            commit the run is for, if it names the version
+#                            in Cargo.toml (Run workflow on main, tag v1.2.3)
 #       - with no tag      → test build only; files are kept as workflow
 #                            artifacts and nothing is published
+#
+# The text of a release is .github/release-notes/<tag>.md when there is
+# one, followed by the list of downloads.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to (re)build and publish, e.g. v0.1.0. Leave empty for a test build."
+        description: "Tag to build and publish, e.g. v0.1.0 (made on this branch if new). Leave empty for a test build."
         required: false
         default: ""
 
@@ -41,8 +47,39 @@ env:
   TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
 
 jobs:
+  # A manual run for a tag that does not exist yet makes it first. A tag
+  # pushed by this workflow starts no other run.
+  tag:
+    name: Tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+        with:
+          fetch-depth: 0
+
+      - name: Make the tag if it is new
+        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+            echo "::notice::$TAG exists: building it again."
+            exit 0
+          fi
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::$TAG does not exist, and this commit is version $VERSION. A new tag must be v$VERSION."
+            exit 1
+          fi
+          git config user.name "iProDev"
+          git config user.email "1952944+iprodev@users.noreply.github.com"
+          git tag -a "$TAG" -m "YourTURN $VERSION"
+          git push origin "$TAG"
+          echo "::notice::Tagged $(git rev-parse --short HEAD) as $TAG."
+
   build:
     name: Build ${{ matrix.name }}
+    needs: tag
     strategy:
       fail-fast: false
       matrix:
@@ -207,6 +244,7 @@ jobs:
   #   curl -LO https://github.com/<repo>/releases/latest/download/yourturn-linux-amd64
   cli:
     name: Build ${{ matrix.asset }}
+    needs: tag
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -291,6 +329,7 @@ jobs:
 
   android:
     name: Build android
+    needs: tag
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -489,11 +528,25 @@ jobs:
           \`\`\`
 
           EOF
+          # What is new comes first, written for the release; without such
+          # a text, the list of commits follows the downloads.
+          GENERATE=--generate-notes
+          if [ -f ".github/release-notes/$TAG.md" ]; then
+            {
+              cat ".github/release-notes/$TAG.md"
+              echo
+              cat notes.md
+              echo "Full list of changes: [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/CHANGELOG.md)"
+            } > full.md
+            mv full.md notes.md
+            GENERATE=
+          fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "Release $TAG exists; uploading assets."
           else
+            # shellcheck disable=SC2086
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "YourTURN $TAG" --notes-file notes.md --generate-notes
+              --title "YourTURN $TAG" --notes-file notes.md $GENERATE
           fi
           gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
 
