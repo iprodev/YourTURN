@@ -273,16 +273,21 @@ impl Answers {
         let second = self.started.elapsed().as_secs() + 1;
         let slot = &self.slots[(self.hasher.hash_one(client_group(ip)) as usize) % ANSWER_SLOTS];
         let limit = u64::from(self.limit);
-        slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-            if value >> 32 != second & 0xffff_ffff {
-                Some((second & 0xffff_ffff) << 32 | 1)
-            } else if value & 0xffff_ffff < limit {
-                Some(value + 1)
+        let second = second & 0xffff_ffff;
+        let mut current = slot.load(Ordering::Relaxed);
+        loop {
+            let next = if current >> 32 != second {
+                second << 32 | 1
+            } else if current & 0xffff_ffff < limit {
+                current + 1
             } else {
-                None
+                return false;
+            };
+            match slot.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
             }
-        })
-        .is_ok()
+        }
     }
 }
 

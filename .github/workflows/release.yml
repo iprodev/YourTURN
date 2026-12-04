@@ -380,15 +380,24 @@ jobs:
           docker run --rm yourturn:test --version
           # A real start: it must open its port, write its settings to the
           # volume and stop cleanly.
-          docker run -d --name yourturn-test -e YOURTURN_API=0.0.0.0:3480 -e YOURTURN_API_TOKEN=test-token \
+          docker run -d --name yourturn-test -e YOURTURN_API=0.0.0.0:3480 \
+            -e YOURTURN_API_TOKEN=test-token-0123456789 \
             -p 127.0.0.1:34800:3480/tcp yourturn:test
           sleep 5
-          curl -fsS -H "Authorization: Bearer test-token" http://127.0.0.1:34800/status
+          curl -fsS -H "Authorization: Bearer test-token-0123456789" http://127.0.0.1:34800/status
+          # The password is shown on request, and is not in the log.
+          docker exec yourturn-test /yourturn info > info.txt
+          PASSWORD=$(sed -n 's/^ *Password *//p' info.txt)
+          test -n "$PASSWORD"
           docker stop yourturn-test
           docker logs yourturn-test > start.log 2>&1
           cat start.log
           grep -q "TURN server listening on 0.0.0.0:3478" start.log
           grep -q "TURN server stopped" start.log
+          if grep -qF "$PASSWORD" start.log; then
+            echo "the password is in the log"
+            exit 1
+          fi
           # Every architecture must build.
           docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 .
 
