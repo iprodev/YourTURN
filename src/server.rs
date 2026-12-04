@@ -8,32 +8,32 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context as _};
 use async_trait::async_trait;
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use turn::allocation::AllocationInfo;
-use turn::relay::RelayAddressGenerator;
-use turn::server::config::{ConnConfig, ServerConfig};
-use turn::server::Server;
 use webrtc_util::Conn;
 
 use crate::api::ApiServer;
 use crate::auth::Authenticator;
 use crate::config::RuntimeConfig;
+use crate::engine::server::config::{ListenerConfig, ServerConfig};
+use crate::engine::server::guard::Limits;
+use crate::engine::server::Server;
 use crate::info::ServerInfo;
-use crate::logging::printable;
-use crate::net::AddressBook;
-use crate::relay::{Listener, PeerRules, Relays, Sessions};
-use crate::stream::{self, StreamConn};
+use crate::net::{self, AddressBook};
+use crate::relay::{Dialed, Listener, PeerRules, Quotas, Relays, Sessions};
+use crate::stream::{self, StreamConn, TlsSource};
 
 pub use crate::relay::{SessionInfo, Stats, Transport};
 
-/// How often sessions without a user name are looked up again.
-const MONITOR_INTERVAL: Duration = Duration::from_secs(1);
-/// How soon after a session opened the library is asked for its user: it
-/// needs a moment to file the session, and many may open at once.
-const NAMING_DELAY: Duration = Duration::from_millis(100);
 /// Upper bound for waiting until the OS has released the listening socket.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often this computer's own addresses are looked up again.
+const OWN_ADDRESS_INTERVAL: Duration = Duration::from_secs(10);
+/// Most relay sessions at a time, unless the settings say otherwise.
+pub const DEFAULT_MAX_SESSIONS: usize = 5000;
+/// Open files kept free for everything that is neither a connection nor a
+/// session: the listening sockets, the API and its clients, log files,
+/// relay sockets held in reserve.
+const SPARE_FILES: u64 = 128;
 
 type SharedInfo = Arc<RwLock<Arc<ServerInfo>>>;
 
@@ -48,8 +48,8 @@ pub struct TurnServer {
     addresses: Arc<RwLock<AddressBook>>,
     sessions: Arc<Sessions>,
     started: Instant,
-    monitor: JoinHandle<()>,
-    close_listener: JoinHandle<()>,
+    /// Keeps the peer rules informed of this computer's addresses.
+    own_addresses: JoinHandle<()>,
     api: Option<ApiServer>,
 }
 
@@ -66,27 +66,42 @@ impl TurnServer {
         let socket = Arc::new(socket);
         let socket_ref = Arc::downgrade(&socket);
 
-        let sessions = Arc::new(Sessions::default());
+        let limits = stream::Limits::for_open_files(open_files);
+        let streams_on = cfg.tcp || cfg.tls.is_some();
+        let quotas = session_quotas(
+            cfg,
+            open_files,
+            if streams_on {
+                limits.max_connections
+            } else {
+                0
+            },
+        );
+        let sessions = Arc::new(Sessions::new(quotas));
         let addresses = Arc::new(RwLock::new(cfg.address_book()));
-        let relays = |listener: &Arc<Listener>| -> Box<dyn RelayAddressGenerator + Send + Sync> {
-            Box::new(Relays {
+        let rules = Arc::new(PeerRules::new(
+            cfg.lan_peers,
+            cfg.allowed_peers.clone(),
+            cfg.denied_peers.clone(),
+        ));
+        rules.set_own_addresses(net::own_addresses());
+        let relays = |listener: &Arc<Listener>, dialed: Option<Dialed>| {
+            Arc::new(Relays {
                 listener: Arc::clone(listener),
                 sessions: Arc::clone(&sessions),
                 bind_ip: cfg.listen_ip,
                 addresses: Arc::clone(&addresses),
                 ports: cfg.relay_ports,
-                rules: PeerRules {
-                    lan_peers: cfg.lan_peers,
-                },
+                rules: Arc::clone(&rules),
+                dialed,
             })
         };
-        let udp = Listener::new(0, Transport::Udp);
-        let mut conn_configs = vec![ConnConfig {
-            relay_addr_generator: relays(&udp),
-            conn: Arc::new(UdpListener {
-                socket,
-                listener: udp,
-            }),
+        let udp = relays(&Listener::new(0, Transport::Udp), None);
+        let mut listener_configs = vec![ListenerConfig {
+            conn: Arc::new(UdpListener { socket }),
+            connection_oriented: false,
+            relays: Arc::clone(&udp) as _,
+            observer: udp,
         }];
 
         // TURN over TCP on the same port, and over TLS on its own port.
@@ -96,10 +111,9 @@ impl TurnServer {
             listeners.push((local_addr, None));
         }
         if let Some(tls) = &cfg.tls {
-            let acceptor = stream::load_tls(&tls.cert, &tls.key)?;
-            listeners.push((SocketAddr::new(cfg.listen_ip, tls.port), Some(acceptor)));
+            let source = Arc::new(TlsSource::load(&tls.cert, &tls.key)?);
+            listeners.push((SocketAddr::new(cfg.listen_ip, tls.port), Some(source)));
         }
-        let limits = stream::Limits::for_open_files(open_files);
         for (addr, tls) in listeners {
             let transport = if tls.is_some() {
                 Transport::Tls
@@ -109,7 +123,7 @@ impl TurnServer {
             let tcp = TcpListener::bind(addr)
                 .await
                 .map_err(|e| bind_error(e, addr, transport.as_str()))?;
-            let listener = Listener::new(conn_configs.len(), transport);
+            let listener = Listener::new(listener_configs.len(), transport);
             let conn = Arc::new(StreamConn::new(
                 tcp,
                 tls,
@@ -117,9 +131,17 @@ impl TurnServer {
                 Arc::clone(&sessions),
                 limits,
             )?);
-            conn_configs.push(ConnConfig {
+            // A relay is announced on the network its client connected over.
+            let dialed: Dialed = {
+                let conn = Arc::downgrade(&conn);
+                Arc::new(move |client| conn.upgrade()?.dialed(client))
+            };
+            let relays = relays(&listener, Some(dialed));
+            listener_configs.push(ListenerConfig {
                 conn: Arc::clone(&conn) as Arc<dyn Conn + Send + Sync>,
-                relay_addr_generator: relays(&listener),
+                connection_oriented: true,
+                relays: Arc::clone(&relays) as _,
+                observer: relays,
             });
             streams.push(conn);
         }
@@ -144,20 +166,21 @@ impl TurnServer {
             None => None,
         };
 
-        let (close_tx, close_rx) = mpsc::channel(64);
         let server = Server::new(ServerConfig {
-            conn_configs,
+            listeners: listener_configs,
             realm: cfg.realm.clone(),
             auth_handler: Arc::new(auth),
             channel_bind_timeout: Duration::ZERO,
-            alloc_close_notify: Some(close_tx),
+            limits: Limits {
+                login_failures: cfg.max_failed_logins,
+                ..Limits::default()
+            },
         })
         .await
         .context("could not start the TURN server")?;
         let server = Arc::new(server);
 
-        let monitor = tokio::spawn(name_sessions(Arc::clone(&server), Arc::clone(&sessions)));
-        let close_listener = tokio::spawn(listen_for_closed(close_rx, Arc::clone(&sessions)));
+        let own_addresses = tokio::spawn(follow_own_addresses(Arc::clone(&rules)));
 
         let mut transports = String::from("UDP");
         if cfg.tcp {
@@ -184,6 +207,24 @@ impl TurnServer {
         if !cfg.users.is_empty() {
             log::info!("{} users can sign in", cfg.users.len() + 1);
         }
+        log::info!(
+            "Up to {} relay sessions at a time{}",
+            quotas.total,
+            match quotas.per_address {
+                0 => String::new(),
+                n => format!(", {n} from one address"),
+            }
+        );
+        if !cfg.allowed_peers.is_empty() || !cfg.denied_peers.is_empty() {
+            log::info!(
+                "Peer lists: {} allowed, {} denied",
+                cfg.allowed_peers.len(),
+                cfg.denied_peers.len()
+            );
+        }
+        for warning in &cfg.warnings {
+            log::warn!("{warning}");
+        }
 
         Ok(Self {
             server,
@@ -193,8 +234,7 @@ impl TurnServer {
             addresses,
             sessions,
             started,
-            monitor,
-            close_listener,
+            own_addresses,
             api,
         })
     }
@@ -272,15 +312,12 @@ impl TurnServer {
             streams,
             sessions,
             started,
-            monitor,
-            close_listener,
+            own_addresses,
             api,
             ..
         } = self;
 
-        // The monitor holds a reference to the server; stop it first.
-        monitor.abort();
-        let _ = monitor.await;
+        own_addresses.abort();
         if let Some(api) = api {
             api.stop().await;
         }
@@ -293,15 +330,6 @@ impl TurnServer {
         // Closes the TCP/TLS listeners and waits until their ports are free.
         for conn in streams.iter() {
             conn.shutdown().await;
-        }
-
-        // All allocation managers are gone now, so the notification channel
-        // closes and the listener finishes on its own.
-        if tokio::time::timeout(Duration::from_secs(2), close_listener)
-            .await
-            .is_err()
-        {
-            log::debug!("allocation listener did not finish in time");
         }
 
         let deadline = Instant::now() + RELEASE_TIMEOUT;
@@ -382,10 +410,56 @@ impl StatsHandle {
     }
 }
 
+/// How many sessions a server with these settings takes at a time: what
+/// the settings ask for, but never more than there are open files for.
+/// `connections` is the share of open files set aside for TCP and TLS
+/// connections.
+fn session_quotas(cfg: &RuntimeConfig, open_files: Option<u64>, connections: usize) -> Quotas {
+    let room = open_files.map(|limit| {
+        usize::try_from(
+            limit
+                .saturating_sub(connections as u64)
+                .saturating_sub(SPARE_FILES),
+        )
+        .unwrap_or(usize::MAX)
+        .max(16)
+    });
+    let total = match (cfg.max_sessions, room) {
+        (Some(wanted), Some(room)) if wanted > room => {
+            log::warn!(
+                "max_sessions = {wanted}, but this system lets the server keep only {} files \
+                 open: at most {room} sessions are served. Raise the open-file limit (ulimit \
+                 -n, or LimitNOFILE in a systemd unit) to serve more.",
+                open_files.unwrap_or_default()
+            );
+            room
+        }
+        (Some(wanted), _) => wanted,
+        (None, Some(room)) => room.min(DEFAULT_MAX_SESSIONS),
+        (None, None) => DEFAULT_MAX_SESSIONS,
+    };
+    Quotas {
+        total,
+        per_address: cfg.max_sessions_per_ip,
+        per_user: cfg.max_sessions_per_user,
+    }
+}
+
+/// What this computer's addresses are changes: networks come and go.
+async fn follow_own_addresses(rules: Arc<PeerRules>) {
+    let mut interval = tokio::time::interval(OWN_ADDRESS_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        if let Ok(addresses) = tokio::task::spawn_blocking(net::own_addresses).await {
+            rules.set_own_addresses(addresses);
+        }
+    }
+}
+
 /// The UDP socket clients talk to.
 struct UdpListener {
     socket: Arc<UdpSocket>,
-    listener: Arc<Listener>,
 }
 
 #[async_trait]
@@ -398,19 +472,14 @@ impl Conn for UdpListener {
         Ok(self.recv_from(buf).await?.0)
     }
 
-    /// Never fails: an error would stop the library from serving UDP
+    /// Never fails: an error would stop the engine from serving UDP
     /// altogether, and what a UDP socket reports here are passing things
     /// (on Windows, that an earlier reply could not be delivered).
     async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
         let mut errors = 0u32;
         loop {
             match self.socket.recv_from(buf).await {
-                Ok((n, from)) => {
-                    // The library handles this message before it asks for
-                    // the next.
-                    self.listener.handling(from, None);
-                    return Ok((n, from));
-                }
+                Ok(received) => return Ok(received),
                 Err(e) => {
                     errors += 1;
                     log::debug!("UDP receive error: {e}");
@@ -440,63 +509,13 @@ impl Conn for UdpListener {
         None
     }
 
-    /// Does nothing: the library calls this whenever one session ends. The
-    /// socket closes when the server is dropped.
+    /// Does nothing: the socket closes when the server is dropped.
     async fn close(&self) -> webrtc_util::Result<()> {
         Ok(())
     }
 
     fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
         self
-    }
-}
-
-/// The library knows the user of every session; ask it about new ones and
-/// announce them in the log.
-async fn name_sessions(server: Arc<Server>, sessions: Arc<Sessions>) {
-    let mut interval = tokio::time::interval(MONITOR_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {}
-            () = sessions.opened() => tokio::time::sleep(NAMING_DELAY).await,
-        }
-        if !sessions.has_unnamed() {
-            continue;
-        }
-        let Ok(allocations) = server.get_allocations_info(None).await else {
-            return; // server closed
-        };
-        for info in allocations.values() {
-            if let Some(session) = sessions.set_user(info.relay_addr, &info.username) {
-                log::info!(
-                    "New relay session #{}: user \"{}\" from {} ({}) -> relay {}",
-                    session.id,
-                    printable(&info.username),
-                    session.client,
-                    session.transport.as_str(),
-                    session.relay_addr
-                );
-            }
-        }
-    }
-}
-
-/// Logs the sessions the library closed: released by their client, or
-/// expired.
-async fn listen_for_closed(mut rx: mpsc::Receiver<AllocationInfo>, sessions: Arc<Sessions>) {
-    while let Some(info) = rx.recv().await {
-        // Relay sockets that never carried a session are not in the books.
-        if let Some(closed) = sessions.finish(info.relay_addr) {
-            log::info!(
-                "Relay session closed: user \"{}\" from {} ({}) (sent {}, received {})",
-                printable(&info.username),
-                closed.client,
-                closed.transport.as_str(),
-                format_bytes(closed.sent),
-                format_bytes(closed.received)
-            );
-        }
     }
 }
 

@@ -52,7 +52,7 @@ fn guard(f: impl FnOnce() -> String) -> String {
 }
 
 fn load_config(b: &Bridge) -> Config {
-    match Config::load_or_create(&b.config_path) {
+    match Config::load_or_repair(&b.config_path) {
         Ok(outcome) => {
             if let Some(w) = outcome.warning {
                 log::warn!("{w}");

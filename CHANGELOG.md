@@ -4,21 +4,121 @@ All notable changes to YourTURN are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-04
+
+Hardening. The TURN protocol engine now lives in this repository
+(`src/engine`, taken from the `turn` crate of the WebRTC.rs project), so that
+the server itself decides how sessions are admitted, limited and ended.
+
+### Before you update
+- **Services and containers no longer print the password.** `yourturn start`
+  shows it only on a terminal; in a service journal or `docker logs` it says
+  where to find it: `yourturn info` (in Docker: `docker exec yourturn
+  /yourturn info`). `--show-password` brings the old behaviour back.
+- **The command line refuses a settings file with a mistake in it** (a
+  misspelled setting, a value that makes no sense) and says what is wrong,
+  instead of starting with other settings than the ones you wrote.
+- **A relay with a public address no longer reaches the computer it runs
+  on.** If a media server or another service on the same machine has to be
+  reachable through the relay, list it under `allowed_peers`.
+- **One client address gets 256 sessions at a time** and the server 5000 in
+  all, unless you set other numbers (`max_sessions_per_ip`, `max_sessions`).
+- An API that other computers can reach needs a token of at least 16
+  characters.
+
+### Security
+- **A flood of requests without a password could stop the server.** Every
+  such request left an entry behind for an hour, and every other request
+  walked through all of them: a few hundred kilobits per second of junk were
+  enough to make logins fail and to keep one processor core busy. Nothing is
+  stored any more: the server signs what it hands out and checks the
+  signature.
+- **A session could reach other programs on the server computer** through
+  the server's own public address, past any firewall in front of it. A relay
+  with a public address now refuses this computer's own addresses, on every
+  network it is on.
+- **Sessions were unlimited.** One user could open sessions until the server
+  ran out of memory or of open files, at which point the API and TCP stopped
+  working without a word in the log. There are limits now: per client
+  address, per user if wanted, and for the server as a whole, which also
+  leaves room for everything else that needs open files. A refused session
+  is answered properly (486 or 508), counted, and reported in the log.
+- **Passwords could be guessed without limit and without a trace**, thousands
+  of times per second. Failed logins are now logged and counted, and an
+  address that fails 30 times within a minute is ignored for a minute, then
+  two, four… up to 15 (`max_failed_logins`). Sessions that are open carry
+  on. A request has to carry something the server sent to its address before
+  its password is looked at, so nobody can get somebody else's address
+  paused.
+- **A session opened with time-limited credentials outlived them**: it could
+  be refreshed for as long as its device liked. It now ends when the
+  credentials do.
+- **The password ended up in service logs** (journald, `docker logs`),
+  because `yourturn start` printed it. See above.
+- The server could be used to send unrequested traffic to somebody else:
+  an answer to a request without a password is almost four times as large as
+  the request, and UDP senders can be made up. One address now gets at most
+  200 such answers per second.
+- The API stopped answering when 16 connections were opened and left idle.
+  It now serves 32 at a time and makes room for a new one by closing the
+  oldest; a request has 5 seconds to arrive, and a wrong token is answered
+  with a delay.
+- Weak secrets are pointed out at start: passwords shorter than 8
+  characters, a shared secret shorter than 16, and an API that listens
+  beyond 127.0.0.1 (its token travels unencrypted).
+- The settings file was readable by other users of the computer for a
+  moment each time it was written.
+- One session can hold 256 permissions and 256 channels. A slow device on
+  TCP or TLS can have at most 1 MB of relayed data waiting for it.
+- A TCP or TLS client limit that counted per address counts an IPv6 /64 as
+  one address, as the new limits do.
+
+### Fixed
+- **A typing mistake in the settings file reset everything.** A value like
+  `port = 70000` made the server start with fresh defaults: a new password,
+  no users, listening on every address. The command line now stops with an
+  explanation and leaves the file alone. The apps keep every setting that is
+  usable, say what they could not use, and keep a copy of the file
+  (`config.toml.bak`).
+- Misspelled settings (`lan_peer`, `api_tokn`, `[[user]]`) were silently
+  ignored. They are errors now, with the setting that was probably meant.
+- `yourturn info | head` and similar ended with a crash report.
+- The desktop app saved settings only when the server was turned on or the
+  app closed properly. It now saves a moment after each change.
+- Over TCP and TLS, an answer of the server could be lost when its device
+  was slow to read relayed data, leaving the device waiting for good.
+  Answers have a queue of their own now and are written first.
+- A renewed TLS certificate was only read at the next start. The files are
+  checked twice a minute and loaded again when they changed.
+- `--public-ip public` asked for the public address once. It is asked for
+  again every five minutes, and a new address is announced without a
+  restart.
+- A session that was disconnected could be answered with "allocation
+  mismatch" when its device asked for a new one right away.
 
 ### Added
-- Windows on ARM: releases carry `yourturn-windows-arm64.exe`,
-  `yourturn-cli-windows-arm64.exe` and `yourturn-<version>-windows-arm64.zip`,
-  built and tested on an ARM machine. CI runs the tests there too.
-- Releases also carry the Windows programs as plain `.exe` files
-  (`yourturn-windows-amd64.exe`, `yourturn-cli-windows-amd64.exe`) and the
-  macOS app as a disk image (`yourturn-macos-universal.dmg`), next to the
-  zip archives.
+- **Lists of peers that are always or never reachable**, like coturn's
+  `allowed-peer-ip` and `denied-peer-ip`: `allowed_peers` and `denied_peers`
+  in the settings file, `--allow-peer` and `--deny-peer` on the command
+  line, two fields under *Settings → Network* in the desktop app. An entry
+  is an address or a network, with ports if you like: `192.168.7.0/24`,
+  `203.0.113.9:10000-20000`, `[2001:db8::/32]`. What is allowed wins over
+  every other rule.
+- Limits: `max_sessions` (0 = automatic), `max_sessions_per_ip`,
+  `max_sessions_per_user`, `max_failed_logins`, each also as a command-line
+  option and an environment variable.
+- `/status` and `/metrics` report refused sessions and failed logins
+  (`yourturn_refused_sessions_total`, `yourturn_failed_logins_total`).
+- `yourturn start --show-password`.
 
 ### Changed
-- The first-start notes for macOS describe *System Settings → Privacy &
-  Security → Open Anyway*: since macOS 15 a right-click no longer opens an
-  app that is not notarized.
+- A session is listed with its user from its first moment, and the log says
+  why each one ended (released, expired, its connection closed,
+  disconnected).
+- A request with an outdated nonce is answered with 438 before its password
+  is checked, as RFC 5389 and coturn do.
+- Dates and times come from `jiff` instead of `chrono`; dependencies are
+  updated.
 
 ## [0.4.0] - 2026-12-02
 
@@ -47,6 +147,13 @@ project uses [Semantic Versioning](https://semver.org/).
   v2rayN and similar clients are recognised as tunnels on Windows.
 
 ### Added
+- Windows on ARM: releases carry `yourturn-windows-arm64.exe`,
+  `yourturn-cli-windows-arm64.exe` and `yourturn-<version>-windows-arm64.zip`,
+  built and tested on an ARM machine. CI runs the tests there too.
+- Releases also carry the Windows programs as plain `.exe` files
+  (`yourturn-windows-amd64.exe`, `yourturn-cli-windows-amd64.exe`) and the
+  macOS app as a disk image (`yourturn-macos-universal.dmg`), next to the
+  zip archives.
 - **Several users.** Any number of users next to the main one, each with a
   password of their own, so a device can lose access without anybody else
   changing theirs. App: *Settings → Authentication → More users*; CLI:
@@ -86,6 +193,9 @@ project uses [Semantic Versioning](https://semver.org/).
   (UDP, TCP, TLS).
 - The listening and relay sockets keep going after passing receive errors
   (Windows reports undeliverable replies that way) instead of giving up.
+- The first-start notes for macOS describe *System Settings → Privacy &
+  Security → Open Anyway*: since macOS 15 a right-click no longer opens an
+  app that is not notarized.
 
 ### Upgrade notes
 - If your server has a **public address** and a device on the server's own

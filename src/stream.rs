@@ -1,19 +1,19 @@
 //! TURN over TCP and TLS, for clients whose network blocks UDP.
 //!
-//! The TURN library only speaks datagrams. This module accepts TCP (or TLS)
+//! The TURN engine only speaks datagrams. This module accepts TCP (or TLS)
 //! connections, cuts each byte stream into the messages TURN uses (STUN
 //! messages and ChannelData frames, RFC 8656 §12.5) and hands them to the
-//! library as if they came from one datagram socket, with each client's TCP
+//! engine as if they came from one datagram socket, with each client's TCP
 //! address as the source. Replies go back down the right connection.
 //! Relaying to peers stays UDP, as with every other TURN server.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -28,6 +28,7 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use webrtc_util::Conn;
 
+use crate::engine::server::guard::client_group;
 use crate::logging::Throttle;
 use crate::relay::{Listener, Sessions};
 
@@ -35,11 +36,19 @@ use crate::relay::{Listener, Sessions};
 /// fewer open files.
 pub const MAX_CONNECTIONS: usize = 4096;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Frames waiting to be written to one client; more are dropped, like UDP
-/// packets on a congested link.
+/// Relayed packets waiting to be written to one client: this many, or this
+/// many bytes, whichever is less. More are dropped, like UDP packets on a
+/// congested link.
 const SEND_QUEUE: usize = 1024;
+const SEND_QUEUE_BYTES: usize = 1 << 20;
+/// Answers of the server waiting to be written to one client. They go out
+/// before relayed packets, and are never dropped: a client that leaves this
+/// many unread is not listening, and its connection is closed.
+const CONTROL_QUEUE: usize = 128;
 /// Frames read from all clients, waiting for the TURN server.
 const RECEIVE_QUEUE: usize = 1024;
+/// How often the TLS certificate files are looked at for a renewal.
+const TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 
 /// What a listener allows.
 ///
@@ -91,9 +100,23 @@ impl Limits {
     }
 }
 
-/// A frame of a client, and the local address that client connected to.
-type Frame = (Vec<u8>, SocketAddr, IpAddr);
-type Peers = Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>;
+/// A frame of a client.
+type Frame = (Vec<u8>, SocketAddr);
+
+/// The way to one connected client.
+#[derive(Clone)]
+struct Peer {
+    /// Answers to its requests.
+    control: mpsc::Sender<Vec<u8>>,
+    /// Packets relayed from its peers.
+    data: mpsc::Sender<Vec<u8>>,
+    /// Bytes waiting in `data`.
+    queued: Arc<AtomicUsize>,
+    /// The local address it connected to.
+    dialed: IpAddr,
+}
+
+type Peers = Mutex<HashMap<SocketAddr, Peer>>;
 
 #[derive(Default)]
 struct Connections {
@@ -105,14 +128,14 @@ impl Connections {
     fn insert(&mut self, addr: SocketAddr, task: AbortHandle) {
         self.tasks.insert(addr, task);
         self.by_ip
-            .entry(addr.ip().to_canonical())
+            .entry(client_group(addr.ip()))
             .or_default()
             .push(addr);
     }
 
     fn remove(&mut self, addr: &SocketAddr) {
         self.tasks.remove(addr);
-        let ip = addr.ip().to_canonical();
+        let ip = client_group(addr.ip());
         if let Some(list) = self.by_ip.get_mut(&ip) {
             list.retain(|a| a != addr);
             if list.is_empty() {
@@ -144,7 +167,8 @@ impl Shared {
                 limits.max_connections
             ));
         }
-        let ip = addr.ip().to_canonical();
+        // An IPv6 /64 is one customer, however many addresses it uses.
+        let ip = client_group(addr.ip());
         let waiting = connections.by_ip.get(&ip).map_or(0, |list| {
             if list.len() < limits.waiting_per_ip {
                 return 0;
@@ -156,10 +180,25 @@ impl Shared {
         (waiting >= limits.waiting_per_ip)
             .then(|| format!("{ip} already has {waiting} connections that don't use the relay"))
     }
+
+    /// Closes the connection of `addr` now, and its session with it.
+    fn drop_connection(&self, addr: SocketAddr) {
+        lock(&self.peers).remove(&addr);
+        let task = {
+            let mut connections = lock(&self.connections);
+            let task = connections.tasks.get(&addr).cloned();
+            connections.remove(&addr);
+            task
+        };
+        if let Some(task) = task {
+            task.abort();
+        }
+        self.sessions.client_gone(self.listener.id, addr);
+    }
 }
 
 /// A TCP or TLS listener that looks like one datagram socket to the TURN
-/// library.
+/// engine.
 pub struct StreamConn {
     local_addr: SocketAddr,
     incoming: tokio::sync::Mutex<mpsc::Receiver<Frame>>,
@@ -169,12 +208,11 @@ pub struct StreamConn {
 
 impl StreamConn {
     /// Starts accepting connections on `socket`; with `tls`, every
-    /// connection starts with a TLS handshake. `listener` is how relays
-    /// learn which client they belong to; `sessions` is told when a
+    /// connection starts with a TLS handshake. `sessions` is told when a
     /// client's connection ends.
     pub fn new(
         socket: TcpListener,
-        tls: Option<TlsAcceptor>,
+        tls: Option<Arc<TlsSource>>,
         listener: Arc<Listener>,
         sessions: Arc<Sessions>,
         limits: Limits,
@@ -207,6 +245,12 @@ impl StreamConn {
     /// Connections turned away since start (too many at once).
     pub fn refused(&self) -> u64 {
         self.shared.refused.load(Ordering::Relaxed)
+    }
+
+    /// The local address `client` connected to: on a device with several
+    /// networks, the one that client is on.
+    pub fn dialed(&self, client: SocketAddr) -> Option<IpAddr> {
+        lock(&self.shared.peers).get(&client).map(|p| p.dialed)
     }
 
     /// Stops listening and closes every connection. When this returns, the
@@ -256,7 +300,7 @@ impl Conn for StreamConn {
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
-        let (frame, from, dialed) = self
+        let (frame, from) = self
             .incoming
             .lock()
             .await
@@ -265,8 +309,6 @@ impl Conn for StreamConn {
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
         let n = frame.len().min(buf.len());
         buf[..n].copy_from_slice(&frame[..n]);
-        // The library handles this message before it asks for the next.
-        self.shared.listener.handling(from, Some(dialed));
         Ok((n, from))
     }
 
@@ -274,12 +316,30 @@ impl Conn for StreamConn {
         Err(io::Error::from(io::ErrorKind::Unsupported).into())
     }
 
-    /// Queues `buf` for the connection of `target`. A client that is gone or
-    /// can't keep up loses the message, as it would over UDP.
+    /// Queues `buf` for the connection of `target`.
+    ///
+    /// Relayed packets are what UDP packets are: a client that can't keep
+    /// up loses some. The server's own answers are not: over TCP nobody
+    /// asks twice, so an answer that got lost would leave its client
+    /// waiting for good. They have a queue of their own that is written
+    /// first.
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
-        let sender = lock(&self.shared.peers).get(&target).cloned();
-        if let Some(sender) = sender {
-            let _ = sender.try_send(frame_for_stream(buf));
+        let peer = lock(&self.shared.peers).get(&target).cloned();
+        let Some(peer) = peer else {
+            return Ok(buf.len());
+        };
+        let frame = frame_for_stream(buf);
+        if is_relayed_data(buf) {
+            let len = frame.len();
+            let waiting = peer.queued.fetch_add(len, Ordering::Relaxed);
+            if (waiting != 0 && waiting + len > SEND_QUEUE_BYTES)
+                || peer.data.try_send(frame).is_err()
+            {
+                peer.queued.fetch_sub(len, Ordering::Relaxed);
+            }
+        } else if peer.control.try_send(frame).is_err() {
+            self.shared.drop_connection(target);
+            log::debug!("closed the TCP connection from {target}: it does not read its answers");
         }
         Ok(buf.len())
     }
@@ -292,9 +352,7 @@ impl Conn for StreamConn {
         None
     }
 
-    /// Does nothing. The library calls this whenever the session of one
-    /// client ends, but the listener serves everybody else too: only
-    /// [`StreamConn::shutdown`] stops it.
+    /// Does nothing: only [`StreamConn::shutdown`] stops the listener.
     async fn close(&self) -> webrtc_util::Result<()> {
         Ok(())
     }
@@ -316,6 +374,12 @@ pub fn frame_for_stream(message: &[u8]) -> Vec<u8> {
 
 fn is_channel_data(message: &[u8]) -> bool {
     message.first().is_some_and(|b| b >> 6 == 1)
+}
+
+/// Whether `message` carries a packet of a peer (ChannelData, or a STUN
+/// Data indication) and is not an answer of the server.
+fn is_relayed_data(message: &[u8]) -> bool {
+    is_channel_data(message) || message.starts_with(&[0x00, 0x17])
 }
 
 /// Reads one STUN message or ChannelData frame. `Ok(None)` at the end of
@@ -349,12 +413,23 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Opti
 
 async fn accept_loop(
     socket: TcpListener,
-    tls: Option<TlsAcceptor>,
+    tls: Option<Arc<TlsSource>>,
     incoming: mpsc::Sender<Frame>,
     shared: Arc<Shared>,
 ) {
+    let mut reload = tokio::time::interval(TLS_RELOAD_INTERVAL);
+    reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let (stream, addr) = match socket.accept().await {
+        let accepted = tokio::select! {
+            accepted = socket.accept() => accepted,
+            _ = reload.tick() => {
+                if let Some(tls) = &tls {
+                    tls.reload_if_changed();
+                }
+                continue;
+            }
+        };
+        let (stream, addr) = match accepted {
             Ok(accepted) => accepted,
             Err(e) => {
                 // E.g. out of file descriptors: wait a little instead of spinning.
@@ -386,7 +461,7 @@ async fn accept_loop(
         let task = tokio::spawn(serve(
             stream,
             addr,
-            tls.clone(),
+            tls.as_ref().map(|tls| tls.acceptor()),
             incoming.clone(),
             Arc::clone(&shared),
         ));
@@ -432,11 +507,33 @@ async fn exchange<S>(
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(SEND_QUEUE);
-    lock(&shared.peers).insert(addr, tx);
+    let (control, mut control_rx) = mpsc::channel::<Vec<u8>>(CONTROL_QUEUE);
+    let (data, mut data_rx) = mpsc::channel::<Vec<u8>>(SEND_QUEUE);
+    let queued = Arc::new(AtomicUsize::new(0));
+    lock(&shared.peers).insert(
+        addr,
+        Peer {
+            control,
+            data,
+            queued: Arc::clone(&queued),
+            dialed,
+        },
+    );
 
     let write = async move {
-        while let Some(frame) = rx.recv().await {
+        loop {
+            // Answers first; both queues close together.
+            let frame = tokio::select! {
+                biased;
+                frame = control_rx.recv() => frame,
+                frame = data_rx.recv() => {
+                    if let Some(frame) = &frame {
+                        queued.fetch_sub(frame.len(), Ordering::Relaxed);
+                    }
+                    frame
+                }
+            };
+            let Some(frame) = frame else { break };
             if writer.write_all(&frame).await.is_err() {
                 break;
             }
@@ -473,7 +570,7 @@ async fn exchange<S>(
             match result {
                 Some(Ok(Some(frame))) => {
                     last_frame = Instant::now();
-                    if incoming.send((frame, addr, dialed)).await.is_err() {
+                    if incoming.send((frame, addr)).await.is_err() {
                         break; // server closed
                     }
                 }
@@ -496,6 +593,80 @@ async fn exchange<S>(
     }
 }
 
+/// What the certificate files looked like when they were last read: time
+/// of the last change and size of each.
+type Stamp = [Option<(SystemTime, u64)>; 2];
+
+/// The TLS certificate of a listener, read again when its files change:
+/// certificates are renewed every few weeks, and a server that only reads
+/// them at start would one day present an expired one.
+pub struct TlsSource {
+    cert: PathBuf,
+    key: PathBuf,
+    current: RwLock<TlsAcceptor>,
+    /// The files as last looked at, whether they could be loaded or not.
+    seen: Mutex<Stamp>,
+}
+
+impl TlsSource {
+    /// Loads the certificate chain and private key (PEM files).
+    pub fn load(cert: &Path, key: &Path) -> anyhow::Result<Self> {
+        let seen = stamp(cert, key);
+        Ok(Self {
+            current: RwLock::new(load_tls(cert, key)?),
+            cert: cert.to_owned(),
+            key: key.to_owned(),
+            seen: Mutex::new(seen),
+        })
+    }
+
+    /// For new connections.
+    pub fn acceptor(&self) -> TlsAcceptor {
+        self.current
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Reads the files again if they changed. A certificate that cannot be
+    /// loaded (half written, or not matching its key yet) leaves the one in
+    /// use in place. Returns whether a new certificate is in use now.
+    pub fn reload_if_changed(&self) -> bool {
+        let now = stamp(&self.cert, &self.key);
+        {
+            let mut seen = lock(&self.seen);
+            if *seen == now {
+                return false;
+            }
+            *seen = now;
+        }
+        match load_tls(&self.cert, &self.key) {
+            Ok(acceptor) => {
+                *self.current.write().unwrap_or_else(|p| p.into_inner()) = acceptor;
+                log::info!(
+                    "The TLS certificate {} changed and was loaded again",
+                    self.cert.display()
+                );
+                true
+            }
+            Err(e) => {
+                log::warn!(
+                    "The TLS certificate files changed but can't be used ({e:#}). The \
+                     certificate loaded before stays in use."
+                );
+                false
+            }
+        }
+    }
+}
+
+fn stamp(cert: &Path, key: &Path) -> Stamp {
+    [cert, key].map(|path| {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    })
+}
+
 /// Loads a PEM certificate chain and private key for TURN over TLS.
 pub fn load_tls(cert: &Path, key: &Path) -> anyhow::Result<TlsAcceptor> {
     let certs = CertificateDer::pem_file_iter(cert)
@@ -506,6 +677,9 @@ pub fn load_tls(cert: &Path, key: &Path) -> anyhow::Result<TlsAcceptor> {
     }
     let key = PrivateKeyDer::from_pem_file(key)
         .with_context(|| format!("could not read the TLS private key {}", key.display()))?;
+    // ring builds everywhere this program does without more tools than a C
+    // compiler, which the provider rustls now prefers does not.
+    #[allow(deprecated)]
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -710,7 +884,10 @@ mod tests {
         let mut stream = TcpStream::connect(f.addr).await.unwrap();
         let client = stream.local_addr().unwrap();
         let relay: SocketAddr = "127.0.0.1:50000".parse().unwrap();
-        let live = f.sessions.open(&f.listener, client, relay);
+        let live = f
+            .sessions
+            .open(&f.listener, client, "alice", relay)
+            .unwrap();
 
         // Well past the limits for connections without a session.
         assert_eq!(
@@ -727,7 +904,10 @@ mod tests {
         // A session that ends leaves its connection the short limits again.
         let mut stream = TcpStream::connect(f.addr).await.unwrap();
         let client = stream.local_addr().unwrap();
-        let live = f.sessions.open(&f.listener, client, relay);
+        let live = f
+            .sessions
+            .open(&f.listener, client, "alice", relay)
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         f.sessions.client_gone(f.listener.id, client);
         assert!(live.is_ended());
@@ -740,7 +920,10 @@ mod tests {
         // Closing the connection from the client side ends the session.
         let stream = TcpStream::connect(f.addr).await.unwrap();
         let client = stream.local_addr().unwrap();
-        let live = f.sessions.open(&f.listener, client, relay);
+        let live = f
+            .sessions
+            .open(&f.listener, client, "alice", relay)
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!live.is_ended());
         drop(stream);
@@ -781,7 +964,8 @@ mod tests {
             let client = stream.local_addr().unwrap();
             lives.push(
                 f.sessions
-                    .open(&f.listener, client, relay(50000 + i as u16)),
+                    .open(&f.listener, client, "alice", relay(50000 + i as u16))
+                    .unwrap(),
             );
         }
         let mut more = Vec::new();
@@ -792,7 +976,11 @@ mod tests {
                 None
             );
             let client = stream.local_addr().unwrap();
-            lives.push(f.sessions.open(&f.listener, client, relay(50010 + i)));
+            lives.push(
+                f.sessions
+                    .open(&f.listener, client, "alice", relay(50010 + i))
+                    .unwrap(),
+            );
             more.push(stream);
         }
         eventually("six connections", || f.conn.connections() == 6).await;
@@ -801,7 +989,11 @@ mod tests {
         for i in 0..2u16 {
             let stream = TcpStream::connect(f.addr).await.unwrap();
             let client = stream.local_addr().unwrap();
-            lives.push(f.sessions.open(&f.listener, client, relay(50020 + i)));
+            lives.push(
+                f.sessions
+                    .open(&f.listener, client, "alice", relay(50020 + i))
+                    .unwrap(),
+            );
             more.push(stream);
         }
         eventually("eight connections", || f.conn.connections() == 8).await;
@@ -816,10 +1008,55 @@ mod tests {
         TcpListener::bind(f.addr).await.expect("port released");
     }
 
-    /// The library closes a listener's socket object whenever one session
-    /// ends. That must not stop the listener (it did, up to 0.3.1).
+    /// Certificates are renewed every few weeks. The files are read again
+    /// when they change; a file that cannot be used changes nothing.
+    #[test]
+    fn a_renewed_certificate_is_loaded() {
+        let dir = std::env::temp_dir().join(format!("yourturn-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        let mut age = 0u64;
+        // Writes a new certificate (or `junk`) and makes the files look a
+        // little newer each time, whatever the clock of the file system.
+        let mut write = |junk: Option<&str>| {
+            let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let pem = junk.map_or_else(|| made.cert.pem(), str::to_owned);
+            std::fs::write(&cert, pem).unwrap();
+            std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
+            age += 10;
+            let time = SystemTime::now() + Duration::from_secs(age);
+            for path in [&cert, &key] {
+                let file = std::fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(time).unwrap();
+            }
+        };
+        write(None);
+        let source = TlsSource::load(&cert, &key).unwrap();
+        assert!(!source.reload_if_changed(), "nothing changed");
+
+        write(None);
+        assert!(source.reload_if_changed(), "the new certificate is in use");
+        assert!(!source.reload_if_changed());
+
+        // Half-written files, or a certificate without its key: the one in
+        // use stays, and nobody is asked again until the files change.
+        write(Some("-----BEGIN CERTIFICATE-----\nnot one\n"));
+        assert!(!source.reload_if_changed());
+        assert!(!source.reload_if_changed());
+        let _ = source.acceptor();
+        write(None);
+        assert!(source.reload_if_changed());
+
+        // Files that are gone change nothing either.
+        std::fs::remove_file(&cert).unwrap();
+        assert!(!source.reload_if_changed());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Closing the socket object the engine holds must not stop the
+    /// listener (it did, up to 0.3.1).
     #[tokio::test]
-    async fn closing_one_session_does_not_stop_the_listener() {
+    async fn closing_the_socket_object_does_not_stop_the_listener() {
         let f = fixture(quick()).await;
         f.conn.close().await.unwrap();
         let mut stream = TcpStream::connect(f.addr).await.unwrap();

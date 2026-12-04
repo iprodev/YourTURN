@@ -8,7 +8,7 @@
 #
 #   sudo sh install-service.sh ./yourturn-linux-amd64
 #
-# Another version:  sudo YOURTURN_VERSION=v0.4.0 sh install-service.sh
+# Another version:  sudo YOURTURN_VERSION=v0.5.0 sh install-service.sh
 # Remove again:     sudo sh install-service.sh --uninstall
 #
 # What it sets up:

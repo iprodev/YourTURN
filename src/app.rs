@@ -1,5 +1,6 @@
 //! Shared entry point for both executables: decides between GUI and CLI.
 
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
@@ -48,7 +49,10 @@ pub fn run(default_mode: DefaultMode) -> ExitCode {
     match cli.command {
         Some(Command::Gui) | None if opens_gui => launch_gui(cli.config),
         Some(Command::Gui) => {
-            eprintln!("This build of YourTURN was compiled without the desktop app.");
+            let _ = writeln!(
+                std::io::stderr(),
+                "This build of YourTURN was compiled without the desktop app."
+            );
             ExitCode::from(2)
         }
         None => {
@@ -65,8 +69,9 @@ fn launch_gui(config: Option<std::path::PathBuf>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             console::attach_to_parent();
-            eprintln!("Could not open the desktop app: {e:#}");
-            eprintln!(
+            let _ = writeln!(std::io::stderr(), "Could not open the desktop app: {e:#}");
+            let _ = writeln!(
+                std::io::stderr(),
                 "Tip: use the command line instead, e.g. `yourturn start` (see `yourturn --help`)."
             );
             ExitCode::FAILURE
@@ -86,6 +91,7 @@ mod console {
     pub fn attach_to_parent() {
         #[cfg(windows)]
         {
+            use std::io::Write as _;
             use std::sync::Once;
             use windows_sys::Win32::System::Console::{
                 AttachConsole, GetConsoleWindow, ATTACH_PARENT_PROCESS,
@@ -94,7 +100,7 @@ mod console {
             ONCE.call_once(|| unsafe {
                 if GetConsoleWindow().is_null() && AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
                     // The shell has already printed its prompt; start on a new line.
-                    eprintln!();
+                    let _ = writeln!(std::io::stderr());
                 }
             });
         }

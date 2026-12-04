@@ -1,9 +1,10 @@
 //! Command-line interface.
 
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _};
@@ -12,9 +13,38 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::config::{default_config_path, Config, LanPeers, RuntimeConfig, User};
 use crate::controller::{NetworkFollower, NETWORK_CHECK_INTERVAL};
 use crate::info::ServerInfo;
+use crate::net::AddressBook;
 use crate::server::{format_bytes, format_duration, TurnServer};
 use crate::yourfile::{self, RelayMode};
 use crate::{api, auth, logging, net, APP_NAME, VERSION};
+
+/// How often a server started with `--public-ip public` asks for its
+/// public address again: home connections get a new one now and then.
+const PUBLIC_IP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Set while a server runs in this process.
+static SERVING: AtomicBool = AtomicBool::new(false);
+
+/// Writes a line to standard output. When nobody reads it any more
+/// (`yourturn info | head`), a command has nothing left to do and ends
+/// quietly; a running server carries on.
+fn out(args: std::fmt::Arguments<'_>) {
+    let mut stdout = io::stdout().lock();
+    if writeln!(stdout, "{args}").is_err() && !SERVING.load(Ordering::Relaxed) {
+        std::process::exit(0);
+    }
+}
+
+macro_rules! outln {
+    () => { out(format_args!("")) };
+    ($($arg:tt)*) => { out(format_args!($($arg)*)) };
+}
+
+/// Like `eprintln!`, but a closed standard error stops nothing.
+macro_rules! errln {
+    () => { let _ = writeln!(io::stderr()); };
+    ($($arg:tt)*) => { let _ = writeln!(io::stderr(), $($arg)*); };
+}
 
 const EXAMPLES: &str = "\
 Examples:
@@ -32,6 +62,8 @@ Examples:
                                      A password of its own for each device
   yourturn start --api 127.0.0.1:3480
                                      Turn on the local API (sessions, /metrics)
+  yourturn start --deny-peer 198.51.100.0/24 --allow-peer 203.0.113.9:10000-20000
+                                     Addresses sessions may never / always reach
   yourturn sessions                  Who is using the running server
   yourturn disconnect 3              End session number 3
 
@@ -173,6 +205,45 @@ pub struct Overrides {
     /// Also write the log to a file per day in this directory ("none" = off)
     #[arg(long, value_name = "DIR", env = "YOURTURN_LOG_DIR")]
     pub log_dir: Option<String>,
+
+    /// Peer addresses sessions may always reach, whatever the other rules
+    /// say: an IP or network, optionally with ports (192.168.7.0/24,
+    /// 203.0.113.9:10000-20000). Repeat for several; replaces the saved
+    /// list ("none" empties it)
+    #[arg(
+        long = "allow-peer",
+        value_name = "RANGE",
+        env = "YOURTURN_ALLOWED_PEERS",
+        value_delimiter = ','
+    )]
+    pub allowed_peers: Vec<String>,
+
+    /// Peer addresses sessions may never reach. Repeat for several;
+    /// replaces the saved list ("none" empties it)
+    #[arg(
+        long = "deny-peer",
+        value_name = "RANGE",
+        env = "YOURTURN_DENIED_PEERS",
+        value_delimiter = ','
+    )]
+    pub denied_peers: Vec<String>,
+
+    /// Most relay sessions at a time (0 = automatic) [saved default: 0]
+    #[arg(long, value_name = "N", env = "YOURTURN_MAX_SESSIONS")]
+    pub max_sessions: Option<u32>,
+
+    /// Most relay sessions of one client address (0 = no limit) [saved default: 256]
+    #[arg(long, value_name = "N", env = "YOURTURN_MAX_SESSIONS_PER_IP")]
+    pub max_sessions_per_ip: Option<u32>,
+
+    /// Most relay sessions of one user (0 = no limit) [saved default: 0]
+    #[arg(long, value_name = "N", env = "YOURTURN_MAX_SESSIONS_PER_USER")]
+    pub max_sessions_per_user: Option<u32>,
+
+    /// Failed logins per minute after which an address is ignored for a
+    /// while (0 = no limit) [saved default: 30]
+    #[arg(long, value_name = "N", env = "YOURTURN_MAX_FAILED_LOGINS")]
+    pub max_failed_logins: Option<u32>,
 }
 
 /// `on`/`off` (also `yes`/`no`, `true`/`false`, `1`/`0`).
@@ -196,6 +267,12 @@ pub struct StartArgs {
     /// Show detailed protocol logs
     #[arg(short, long)]
     pub verbose: bool,
+
+    /// Print the password and the ready-made settings even when the output
+    /// is not a terminal. They then end up wherever the output is kept (the
+    /// journal of a service, `docker logs`)
+    #[arg(long)]
+    pub show_password: bool,
 }
 
 #[derive(Args, Debug)]
@@ -330,7 +407,7 @@ pub fn run(command: Command, config_path: Option<PathBuf>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = io::stdout().flush();
-            eprintln!("Error: {e:#}");
+            errln!("Error: {e:#}");
             ExitCode::FAILURE
         }
     }
@@ -443,6 +520,31 @@ impl Overrides {
         if let Some(v) = &self.log_dir {
             cfg.log_dir = none_to_empty(v);
         }
+        let list = |values: &[String]| -> Vec<String> {
+            values
+                .iter()
+                .map(|v| none_to_empty(v))
+                .filter(|v| !v.is_empty())
+                .collect()
+        };
+        if !self.allowed_peers.is_empty() {
+            cfg.allowed_peers = list(&self.allowed_peers);
+        }
+        if !self.denied_peers.is_empty() {
+            cfg.denied_peers = list(&self.denied_peers);
+        }
+        if let Some(v) = self.max_sessions {
+            cfg.max_sessions = v;
+        }
+        if let Some(v) = self.max_sessions_per_ip {
+            cfg.max_sessions_per_ip = v;
+        }
+        if let Some(v) = self.max_sessions_per_user {
+            cfg.max_sessions_per_user = v;
+        }
+        if let Some(v) = self.max_failed_logins {
+            cfg.max_failed_logins = v;
+        }
         Ok(mode)
     }
 }
@@ -505,20 +607,46 @@ async fn start(config_path: Option<PathBuf>, args: StartArgs) -> anyhow::Result<
     }
     let mut runtime_cfg = resolve(&cfg, mode).await?;
 
+    // From here on, output nobody reads is no reason to stop.
+    SERVING.store(true, Ordering::Relaxed);
     let server = TurnServer::start(&runtime_cfg).await?;
-    print_details(&server, "TURN server is ON");
+    // What is printed to a terminal is read and gone. What is printed to
+    // anything else is kept: the journal of a service, `docker logs`. A
+    // password does not belong there.
+    let secrets = args.show_password || io::stdout().is_terminal();
+    print_details(&server, "TURN server is ON", secrets);
 
     // Auto-detected LAN addresses follow the network (another Wi-Fi, a new
-    // DHCP lease); a fixed or public address stays as it is.
+    // DHCP lease); a fixed address stays as it is.
     let follow = mode == PublicIpMode::FromConfig && runtime_cfg.relay_ip_auto;
     let mut follower = NetworkFollower::default();
     let mut ticker = tokio::time::interval(NETWORK_CHECK_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A detected public address is asked for again now and then.
+    let follow_public = mode == PublicIpMode::DetectPublic;
+    let mut public_ticker = tokio::time::interval(PUBLIC_IP_INTERVAL);
+    public_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    public_ticker.reset();
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
+            _ = public_ticker.tick(), if follow_public => {
+                // No answer (the network is down for a moment) changes
+                // nothing.
+                let Ok(ip) = net::detect_public_ip(Duration::from_secs(3)).await else {
+                    continue;
+                };
+                if ip == runtime_cfg.relay_ip || ip.is_ipv4() != runtime_cfg.listen_ip.is_ipv4() {
+                    continue;
+                }
+                log::info!("The public IP changed from {} to {ip}", runtime_cfg.relay_ip);
+                runtime_cfg.relay_ip = ip;
+                if server.set_addresses(AddressBook::fixed(ip)) {
+                    print_details(&server, "the public IP changed, new connection details", secrets);
+                }
+            }
             _ = ticker.tick(), if follow => {
                 let ipv6 = runtime_cfg.listen_ip.is_ipv6();
                 let detected = tokio::task::spawn_blocking(move || net::address_book(ipv6))
@@ -533,32 +661,43 @@ async fn start(config_path: Option<PathBuf>, args: StartArgs) -> anyhow::Result<
                 runtime_cfg.local_nets.clone_from(&book.locals);
                 // The server keeps running and announces the new addresses.
                 if server.set_addresses(book) {
-                    print_details(&server, "the network changed, new connection details");
+                    print_details(&server, "the network changed, new connection details", secrets);
                 }
             }
         }
     }
-    eprintln!();
+    errln!();
     log::info!("Stopping… (press Ctrl+C again to force quit)");
     tokio::select! {
         result = server.stop() => result,
         _ = tokio::signal::ctrl_c() => {
-            eprintln!("Forced exit.");
+            errln!("Forced exit.");
             std::process::exit(130);
         }
     }
 }
 
-/// Prints the connection details of a running server.
-fn print_details(server: &TurnServer, heading: &str) {
+/// Prints the connection details of a running server; with `secrets`, the
+/// password and the settings that contain it as well.
+fn print_details(server: &TurnServer, heading: &str, secrets: bool) {
     let info = server.info();
-    println!("\n{APP_NAME} {VERSION} — {heading}\n");
-    print!("{}", info.summary());
-    println!(
-        "\niceServers for RTCPeerConnection:\n{}\n",
-        info.ice_servers_json()
-    );
-    println!("Press Ctrl+C to stop.\n");
+    outln!("\n{APP_NAME} {VERSION} — {heading}\n");
+    if secrets {
+        outln!("{}", info.summary().trim_end());
+        outln!(
+            "\niceServers for RTCPeerConnection:\n{}\n",
+            info.ice_servers_json()
+        );
+        outln!("Press Ctrl+C to stop.\n");
+    } else {
+        outln!("{}", info.summary_without_password().trim_end());
+        outln!(
+            "\nThe password is not printed, because this output is not a terminal and may be \
+             kept (a service journal, docker logs).\nTo see it and the ready-made settings: \
+             yourturn info   (in Docker: docker exec <container> /yourturn info)\nTo print \
+             them here all the same, start with --show-password.\n"
+        );
+    }
     let _ = io::stdout().flush();
     if let Some(hint) = info.port_forwarding_hint(&net::local_addresses()) {
         log::warn!("{hint}");
@@ -609,19 +748,19 @@ async fn info(config_path: Option<PathBuf>, args: InfoArgs) -> anyhow::Result<()
     }
     match args.format {
         InfoFormat::Text => {
-            println!("{}", info.summary());
-            println!("iceServers:\n{}", info.ice_servers_json());
+            outln!("{}", info.summary());
+            outln!("iceServers:\n{}", info.ice_servers_json());
             if let Some(hint) = info.port_forwarding_hint(&net::local_addresses()) {
-                eprintln!("\nNote: {hint}");
+                errln!("\nNote: {hint}");
             }
         }
-        InfoFormat::Json => println!("{}", info.ice_servers_json()),
-        InfoFormat::Js => println!("{}", info.js_snippet()),
+        InfoFormat::Json => outln!("{}", info.ice_servers_json()),
+        InfoFormat::Js => outln!("{}", info.js_snippet()),
         InfoFormat::Urls => {
             for url in info.turn_urls() {
-                println!("{url}");
+                outln!("{url}");
             }
-            println!("{}", info.stun_url());
+            outln!("{}", info.stun_url());
         }
         InfoFormat::Yourfile => {
             let mode = args.mode.unwrap_or(cfg.yourfile_mode);
@@ -630,11 +769,11 @@ async fn info(config_path: Option<PathBuf>, args: InfoArgs) -> anyhow::Result<()
             if args.qr {
                 let qr = yourfile::qr_terminal(&link, ansi_colors())
                     .ok_or_else(|| anyhow!("the link is too long for a QR code"))?;
-                println!("{qr}");
+                outln!("{qr}");
             }
-            println!("{link}");
+            outln!("{link}");
             // Context goes to stderr so stdout stays just the link.
-            eprintln!(
+            errln!(
                 "\nRelay address {}{} · mode: {mode}\n\
                  Anyone with this link or QR code can use your relay: it includes the password.",
                 info.address(),
@@ -651,7 +790,6 @@ async fn info(config_path: Option<PathBuf>, args: InfoArgs) -> anyhow::Result<()
 
 /// Whether stdout is a terminal that shows ANSI colors (enabled on Windows).
 fn ansi_colors() -> bool {
-    use std::io::IsTerminal;
     if !io::stdout().is_terminal() || std::env::var_os("NO_COLOR").is_some() {
         return false;
     }
@@ -680,7 +818,7 @@ fn ansi_colors() -> bool {
 fn interfaces() -> anyhow::Result<()> {
     let list = net::local_addresses();
     if list.is_empty() {
-        println!("No network addresses found (only loopback).");
+        outln!("No network addresses found (only loopback).");
     }
     for a in &list {
         let kind = if a.is_virtual {
@@ -690,18 +828,18 @@ fn interfaces() -> anyhow::Result<()> {
         } else {
             ""
         };
-        println!("  {:<40} {}{kind}", a.ip.to_string(), a.interface);
+        outln!("  {:<40} {}{kind}", a.ip.to_string(), a.interface);
     }
     let auto = net::detect_local_ip(false)
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "none".into());
-    println!("\nAuto-detected LAN IP: {auto}");
+    outln!("\nAuto-detected LAN IP: {auto}");
     Ok(())
 }
 
 async fn public_ip() -> anyhow::Result<()> {
     let ip: IpAddr = net::detect_public_ip(Duration::from_secs(3)).await?;
-    println!("{ip}");
+    outln!("{ip}");
     Ok(())
 }
 
@@ -710,17 +848,17 @@ fn config_cmd(config_path: Option<PathBuf>, action: ConfigAction) -> anyhow::Res
         .or_else(default_config_path)
         .ok_or_else(|| anyhow!("no settings directory is available on this system"))?;
     match action {
-        ConfigAction::Path => println!("{}", path.display()),
+        ConfigAction::Path => outln!("{}", path.display()),
         ConfigAction::Show => {
             let (cfg, _) = load_config(Some(path.clone()))?;
-            println!("# {}\n", path.display());
-            println!("{}", cfg.to_toml());
+            outln!("# {}\n", path.display());
+            outln!("{}", cfg.to_toml());
         }
         ConfigAction::Reset => {
             let cfg = Config::default();
             cfg.save(&path)?;
-            println!("Settings reset to defaults in {}", path.display());
-            println!("New password: {}", cfg.password);
+            outln!("Settings reset to defaults in {}", path.display());
+            outln!("New password: {}", cfg.password);
         }
     }
     Ok(())
@@ -740,20 +878,20 @@ fn credentials(config_path: Option<PathBuf>, args: CredentialArgs) -> anyhow::Re
     };
     let (username, password) =
         auth::generate_rest_credentials(&secret, args.ttl, args.user.as_deref());
-    let expires = chrono::Local::now()
-        + chrono::Duration::from_std(args.ttl).unwrap_or_else(|_| chrono::Duration::zero());
+    let now = jiff::Zoned::now();
+    let expires = now.checked_add(args.ttl).unwrap_or(now);
     if args.json {
         let value = serde_json::json!({
             "username": username,
             "credential": password,
             "ttl": args.ttl.as_secs(),
-            "expires": expires.to_rfc3339(),
+            "expires": expires.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string(),
         });
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        outln!("{}", serde_json::to_string_pretty(&value)?);
     } else {
-        println!("Username  {username}");
-        println!("Password  {password}");
-        println!("Expires   {}", expires.format("%Y-%m-%d %H:%M:%S %:z"));
+        outln!("Username  {username}");
+        outln!("Password  {password}");
+        outln!("Expires   {}", expires.strftime("%Y-%m-%d %H:%M:%S %:z"));
     }
     Ok(())
 }
@@ -813,12 +951,12 @@ async fn api_call(
 async fn sessions(config_path: Option<PathBuf>, args: SessionsArgs) -> anyhow::Result<()> {
     let list = api_call(config_path.clone(), &args.api, "GET", "/sessions").await?;
     if args.json {
-        println!("{list:#}");
+        outln!("{list:#}");
         return Ok(());
     }
     let status = api_call(config_path, &args.api, "GET", "/status").await?;
     let number = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
-    println!(
+    outln!(
         "{APP_NAME} {} · up {} · {} open, {} since start · {} relayed\n",
         status["version"].as_str().unwrap_or("?"),
         format_duration(Duration::from_secs(number(&status["uptime_seconds"]))),
@@ -828,16 +966,22 @@ async fn sessions(config_path: Option<PathBuf>, args: SessionsArgs) -> anyhow::R
     );
     let list = list.as_array().cloned().unwrap_or_default();
     if list.is_empty() {
-        println!("No open sessions.");
+        outln!("No open sessions.");
         return Ok(());
     }
-    println!(
+    outln!(
         "  {:<5} {:<16} {:<5} {:<24} {:<24} {:<11} {:<10} RECEIVED",
-        "#", "USER", "VIA", "DEVICE", "RELAY", "TIME", "SENT"
+        "#",
+        "USER",
+        "VIA",
+        "DEVICE",
+        "RELAY",
+        "TIME",
+        "SENT"
     );
     for s in &list {
         let text = |v: &serde_json::Value| v.as_str().unwrap_or("?").to_owned();
-        println!(
+        outln!(
             "  {:<5} {:<16} {:<5} {:<24} {:<24} {:<11} {:<10} {}",
             number(&s["id"]),
             logging::printable(s["user"].as_str().unwrap_or("…")),
@@ -849,14 +993,14 @@ async fn sessions(config_path: Option<PathBuf>, args: SessionsArgs) -> anyhow::R
             format_bytes(number(&s["received_bytes"])),
         );
     }
-    println!("\nEnd one with `yourturn disconnect <#>`.");
+    outln!("\nEnd one with `yourturn disconnect <#>`.");
     Ok(())
 }
 
 async fn disconnect(config_path: Option<PathBuf>, args: DisconnectArgs) -> anyhow::Result<()> {
     let path = format!("/sessions/{}/disconnect", args.id);
     api_call(config_path, &args.api, "POST", &path).await?;
-    println!(
+    outln!(
         "Session {} ended. Its device can connect again; to keep it out, remove its user \
          or change the password.",
         args.id
@@ -1005,6 +1149,70 @@ mod tests {
             ..Overrides::default()
         };
         assert!(bad.apply(&mut cfg).is_err());
+    }
+
+    #[test]
+    fn peer_lists_and_limits_from_the_command_line() {
+        let cli = Cli::try_parse_from([
+            "yourturn",
+            "start",
+            "--allow-peer",
+            "192.168.7.0/24",
+            "--allow-peer",
+            "203.0.113.9:10000-20000",
+            "--deny-peer",
+            "198.51.100.0/24,[2001:db8::/32]",
+            "--max-sessions",
+            "300",
+            "--max-sessions-per-ip",
+            "0",
+            "--max-sessions-per-user",
+            "4",
+            "--max-failed-logins",
+            "10",
+            "--show-password",
+        ])
+        .unwrap();
+        let Some(Command::Start(args)) = cli.command else {
+            panic!("start");
+        };
+        assert!(args.show_password);
+        let mut cfg = Config::default();
+        args.overrides.apply(&mut cfg).unwrap();
+        assert_eq!(
+            cfg.allowed_peers,
+            ["192.168.7.0/24", "203.0.113.9:10000-20000"]
+        );
+        assert_eq!(cfg.denied_peers, ["198.51.100.0/24", "[2001:db8::/32]"]);
+        assert_eq!(
+            (
+                cfg.max_sessions,
+                cfg.max_sessions_per_ip,
+                cfg.max_sessions_per_user,
+                cfg.max_failed_logins
+            ),
+            (300, 0, 4, 10)
+        );
+        assert!(cfg.validate().is_ok());
+
+        // Without the options, the saved lists stay; "none" empties one.
+        Overrides::default().apply(&mut cfg).unwrap();
+        assert_eq!(cfg.allowed_peers.len(), 2);
+        let none = Overrides {
+            allowed_peers: vec!["none".into()],
+            ..Overrides::default()
+        };
+        none.apply(&mut cfg).unwrap();
+        assert!(cfg.allowed_peers.is_empty());
+        assert_eq!(cfg.denied_peers.len(), 2);
+
+        // A range that is none is said, not ignored.
+        let bad = Overrides {
+            denied_peers: vec!["example.com".into()],
+            ..Overrides::default()
+        };
+        bad.apply(&mut cfg).unwrap();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

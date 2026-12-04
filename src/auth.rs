@@ -3,16 +3,15 @@
 //! compatible with coturn's `use-auth-secret`).
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::prelude::BASE64_STANDARD;
 use base64::Engine as _;
 use ring::hmac;
-use turn::auth::{generate_auth_key_algorithm, prepare_opaque_string, AuthHandler};
-use turn::Error;
 
-use crate::logging::{printable, Throttle};
+use crate::engine::auth::{
+    generate_auth_key_algorithm, prepare_opaque_string, AuthError, AuthHandler, AuthKey,
+};
 
 /// RFC 8489 password algorithms, in order of preference: SHA-256, then MD5.
 /// Browsers only speak the legacy MD5 scheme, which is what they get when
@@ -46,42 +45,20 @@ impl Authenticator {
         })
     }
 
-    fn password_for(&self, username: &str, src_addr: SocketAddr) -> Result<String, Error> {
+    /// The password of `username`, and until when it is good.
+    fn password_for(&self, username: &str) -> Result<(String, Option<SystemTime>), AuthError> {
         if let Some(password) = self.users.get(username) {
-            return Ok(password.clone());
+            return Ok((password.clone(), None));
         }
-        if let Some(secret) = &self.shared_secret {
-            return match rest_expiry(username) {
-                Some(expiry) if expiry > unix_now() => Ok(rest_password(username, secret)),
-                Some(_) => {
-                    rejected("expired credentials", username, src_addr);
-                    Err(Error::Other("expired credentials".into()))
-                }
-                None => {
-                    rejected("unknown user", username, src_addr);
-                    Err(Error::Other("unknown user".into()))
-                }
-            };
+        let secret = self.shared_secret.as_ref().ok_or(AuthError::UnknownUser)?;
+        match rest_expiry(username) {
+            Some(expiry) if expiry > unix_now() => Ok((
+                rest_password(username, secret),
+                UNIX_EPOCH.checked_add(Duration::from_secs(expiry)),
+            )),
+            Some(_) => Err(AuthError::Expired),
+            None => Err(AuthError::UnknownUser),
         }
-        rejected("unknown user", username, src_addr);
-        Err(Error::Other("unknown user".into()))
-    }
-}
-
-/// Logs a rejected login. The name is whatever the client sent, so it is
-/// escaped, and a client that keeps trying can't fill the log.
-fn rejected(what: &str, username: &str, src_addr: SocketAddr) {
-    static REJECTED: Throttle = Throttle::new(5, Duration::from_secs(60));
-    if let Some(more) = REJECTED.check() {
-        log::warn!(
-            "Rejected {what} \"{}\" from {src_addr}{}",
-            printable(username),
-            if more > 0 {
-                format!(" ({more} more rejected logins not shown)")
-            } else {
-                String::new()
-            }
-        );
     }
 }
 
@@ -90,24 +67,11 @@ impl AuthHandler for Authenticator {
         PASSWORD_ALGORITHMS.to_vec()
     }
 
-    fn auth_handle_algorithm(
-        &self,
-        username: &str,
-        realm: &str,
-        src_addr: SocketAddr,
-        algorithm: u16,
-    ) -> Result<Vec<u8>, Error> {
-        let password = self.password_for(username, src_addr)?;
-        generate_auth_key_algorithm(username, realm, &password, algorithm)
-    }
-
-    fn auth_handle(
-        &self,
-        username: &str,
-        realm: &str,
-        src_addr: SocketAddr,
-    ) -> Result<Vec<u8>, Error> {
-        self.auth_handle_algorithm(username, realm, src_addr, 1)
+    fn key(&self, username: &str, realm: &str, algorithm: u16) -> Result<AuthKey, AuthError> {
+        let (password, valid_until) = self.password_for(username)?;
+        let key = generate_auth_key_algorithm(username, realm, &password, algorithm)
+            .map_err(|_| AuthError::UnsupportedAlgorithm)?;
+        Ok(AuthKey { key, valid_until })
     }
 }
 
@@ -155,24 +119,23 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use turn::auth::generate_auth_key;
-
-    fn addr() -> SocketAddr {
-        "127.0.0.1:5000".parse().unwrap()
-    }
+    use crate::engine::auth::generate_auth_key;
 
     #[test]
     fn static_user_matches_legacy_key() {
         let auth = Authenticator::new([("alice".into(), "s3cret".into())], None).unwrap();
-        let key = auth.auth_handle("alice", "yourturn", addr()).unwrap();
-        assert_eq!(key, generate_auth_key("alice", "yourturn", "s3cret"));
-        assert!(auth.auth_handle("bob", "yourturn", addr()).is_err());
+        let found = auth.key("alice", "yourturn", 1).unwrap();
+        assert_eq!(found.key, generate_auth_key("alice", "yourturn", "s3cret"));
+        assert_eq!(found.valid_until, None, "a password does not expire");
+        assert_eq!(auth.key("bob", "yourturn", 1), Err(AuthError::UnknownUser));
         assert_eq!(
-            auth.auth_handle_algorithm("alice", "yourturn", addr(), 2)
-                .unwrap()
-                .len(),
+            auth.key("alice", "yourturn", 2).unwrap().key.len(),
             32,
             "SHA-256 key"
+        );
+        assert_eq!(
+            auth.key("alice", "yourturn", 9),
+            Err(AuthError::UnsupportedAlgorithm)
         );
     }
 
@@ -183,8 +146,15 @@ mod tests {
 
         let (user, pass) = generate_rest_credentials(secret, Duration::from_secs(600), Some("web"));
         assert!(user.ends_with(":web"));
-        let key = auth.auth_handle(&user, "r", addr()).unwrap();
-        assert_eq!(key, generate_auth_key(&user, "r", &pass));
+        let found = auth.key(&user, "r", 1).unwrap();
+        assert_eq!(found.key, generate_auth_key(&user, "r", &pass));
+        // The session it opens ends when the credentials do.
+        let left = found
+            .valid_until
+            .expect("time-limited")
+            .duration_since(SystemTime::now())
+            .unwrap();
+        assert!((590..=600).contains(&left.as_secs()), "{left:?}");
 
         // An absurd TTL is capped instead of wrapping around into the past.
         let before = unix_now();
@@ -193,8 +163,11 @@ mod tests {
         assert!((before..=unix_now()).contains(&(expiry - MAX_TTL.as_secs())));
 
         let expired = format!("{}:web", unix_now() - 10);
-        assert!(auth.auth_handle(&expired, "r", addr()).is_err());
-        assert!(auth.auth_handle("not-a-timestamp", "r", addr()).is_err());
+        assert_eq!(auth.key(&expired, "r", 1), Err(AuthError::Expired));
+        assert_eq!(
+            auth.key("not-a-timestamp", "r", 1),
+            Err(AuthError::UnknownUser)
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use anyhow::Context as _;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::net::{self, AddressBook, LocalAddress};
+use crate::net::{self, AddressBook, LocalAddress, PeerRange};
 use crate::yourfile::{RelayMode, DEFAULT_APP_URL};
 
 /// Standard STUN/TURN port (RFC 8489 / RFC 8656).
@@ -22,6 +22,17 @@ pub const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0";
 pub const DEFAULT_USERNAME: &str = "yourturn";
 pub const DEFAULT_REALM: &str = "yourturn";
 pub const GENERATED_PASSWORD_LEN: usize = 20;
+/// Sessions one client address may have open, unless the settings say
+/// otherwise.
+pub const DEFAULT_MAX_SESSIONS_PER_IP: u32 = 256;
+/// Failed logins per minute after which an address is paused.
+pub const DEFAULT_MAX_FAILED_LOGINS: u32 = 30;
+/// A password shorter than this gets a warning: whoever can reach the
+/// server can try passwords.
+pub const SHORT_PASSWORD: usize = 8;
+/// Shortest shared secret and shortest API token for an API that other
+/// computers can reach.
+pub const MIN_SECRET_LEN: usize = 16;
 
 /// Whether sessions may relay to addresses on private (local) networks.
 ///
@@ -138,6 +149,23 @@ pub struct Config {
     pub api_token: String,
     /// Directory for daily log files. Empty = no log files.
     pub log_dir: String,
+    /// Peer addresses sessions may always exchange packets with, whatever
+    /// the other rules say: `192.168.7.0/24`, `203.0.113.9:10000-20000`.
+    pub allowed_peers: Vec<String>,
+    /// Peer addresses sessions may never exchange packets with (unless
+    /// they are also in `allowed_peers`).
+    pub denied_peers: Vec<String>,
+    /// Most relay sessions at a time. 0 = automatic: up to 5000, fewer if
+    /// the system allows fewer open files.
+    pub max_sessions: u32,
+    /// Most relay sessions of one client address (an IPv6 /64 counts as
+    /// one address). 0 = no limit.
+    pub max_sessions_per_ip: u32,
+    /// Most relay sessions of one user. 0 = no limit.
+    pub max_sessions_per_user: u32,
+    /// Failed logins one address may make per minute before logins from it
+    /// are ignored for a while. 0 = no limit.
+    pub max_failed_logins: u32,
     /// More users next to `username`: give each device or person their own
     /// password, and take it away again without changing the others.
     pub users: Vec<User>,
@@ -167,6 +195,12 @@ impl Default for Config {
             api_listen: String::new(),
             api_token: String::new(),
             log_dir: String::new(),
+            allowed_peers: Vec::new(),
+            denied_peers: Vec::new(),
+            max_sessions: 0,
+            max_sessions_per_ip: DEFAULT_MAX_SESSIONS_PER_IP,
+            max_sessions_per_user: 0,
+            max_failed_logins: DEFAULT_MAX_FAILED_LOGINS,
             users: Vec::new(),
         }
     }
@@ -193,6 +227,18 @@ pub struct RuntimeConfig {
     /// More `(username, password)` pairs.
     pub users: Vec<(String, String)>,
     pub lan_peers: LanPeers,
+    /// Peers that are always reachable, and peers that never are.
+    pub allowed_peers: Vec<PeerRange>,
+    pub denied_peers: Vec<PeerRange>,
+    /// Most sessions at a time; `None` = automatic.
+    pub max_sessions: Option<usize>,
+    /// Per client address and per user; 0 = no limit.
+    pub max_sessions_per_ip: usize,
+    pub max_sessions_per_user: usize,
+    /// Failed logins per minute and address; 0 = no limit.
+    pub max_failed_logins: u32,
+    /// Things that work but should be changed, to say at start.
+    pub warnings: Vec<String>,
     /// The local control API, if it is on.
     pub api: Option<ApiSettings>,
     pub realm: String,
@@ -253,6 +299,7 @@ pub enum Field {
     Domain,
     Users,
     Api,
+    Peers,
 }
 
 impl fmt::Display for ConfigError {
@@ -318,7 +365,7 @@ impl Config {
         if username.len() > 508 {
             return Err(err(Field::Username, "Username is too long."));
         }
-        if turn::auth::prepare_opaque_string(username).is_err() {
+        if crate::engine::auth::prepare_opaque_string(username).is_err() {
             return Err(err(
                 Field::Username,
                 "Username contains invalid characters.",
@@ -328,14 +375,14 @@ impl Config {
         if self.password.is_empty() {
             return Err(err(Field::Password, "Password cannot be empty."));
         }
-        if turn::auth::prepare_opaque_string(&self.password).is_err() {
+        if crate::engine::auth::prepare_opaque_string(&self.password).is_err() {
             return Err(err(
                 Field::Password,
                 "Password contains invalid characters.",
             ));
         }
 
-        if turn::auth::prepare_realm(self.realm.trim()).is_err() {
+        if crate::engine::auth::prepare_realm(self.realm.trim()).is_err() {
             return Err(err(
                 Field::Realm,
                 "Realm must be 1–127 printable characters.",
@@ -373,6 +420,13 @@ impl Config {
                 Field::SharedSecret,
                 "Shared secret should be at least 8 characters (or empty to disable).",
             ));
+        }
+
+        for (list, name) in [
+            (&self.allowed_peers, "allowed_peers"),
+            (&self.denied_peers, "denied_peers"),
+        ] {
+            net::parse_peer_ranges(list).map_err(|e| err(Field::Peers, format!("{name}: {e}")))?;
         }
 
         if self.tls_enabled() {
@@ -414,8 +468,8 @@ impl Config {
                 ));
             }
             if name.len() > 508
-                || turn::auth::prepare_opaque_string(name).is_err()
-                || turn::auth::prepare_opaque_string(&user.password).is_err()
+                || crate::engine::auth::prepare_opaque_string(name).is_err()
+                || crate::engine::auth::prepare_opaque_string(&user.password).is_err()
             {
                 return Err(err(
                     Field::Users,
@@ -459,10 +513,65 @@ impl Config {
         if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(err(Field::Api, "The API token must not contain spaces."));
         }
+        if !listen.ip().is_loopback() && token.chars().count() < MIN_SECRET_LEN {
+            return Err(err(
+                Field::Api,
+                format!(
+                    "An API that other computers can reach needs a token of at least \
+                     {MIN_SECRET_LEN} characters: anybody who can reach it can try tokens."
+                ),
+            ));
+        }
         Ok(Some(ApiSettings {
             listen,
             token: (!token.is_empty()).then(|| token.to_owned()),
         }))
+    }
+
+    /// Settings that work but are easy to break into. Whoever can reach the
+    /// server can try passwords; the server slows that down, a password
+    /// that takes long to guess ends it.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let short = |password: &str| password.chars().count() < SHORT_PASSWORD;
+        if short(&self.password) {
+            warnings.push(format!(
+                "The password of user \"{}\" is shorter than {SHORT_PASSWORD} characters: \
+                 easy to guess. Choose a longer one.",
+                self.username.trim()
+            ));
+        }
+        let weak: Vec<&str> = self
+            .users
+            .iter()
+            .filter(|u| short(&u.password))
+            .map(|u| u.name.trim())
+            .collect();
+        if !weak.is_empty() {
+            warnings.push(format!(
+                "These users have a password shorter than {SHORT_PASSWORD} characters, easy \
+                 to guess: {}.",
+                weak.join(", ")
+            ));
+        }
+        let secret = self.shared_secret.trim();
+        if !secret.is_empty() && secret.chars().count() < MIN_SECRET_LEN {
+            warnings.push(format!(
+                "The shared secret is shorter than {MIN_SECRET_LEN} characters. Whoever \
+                 finds it out can make credentials at will: use a long random one."
+            ));
+        }
+        if let Ok(Some(api)) = self.api_settings() {
+            if !api.listen.ip().is_loopback() {
+                warnings.push(format!(
+                    "The API listens on {}, where other computers reach it, and its token \
+                     travels unencrypted. Use it on a network you trust, or keep it on \
+                     127.0.0.1 and reach it through an SSH tunnel or a reverse proxy with TLS.",
+                    api.listen
+                ));
+            }
+        }
+        warnings
     }
 
     /// TLS is on once a certificate or key file is set.
@@ -535,6 +644,13 @@ impl Config {
                 .map(|u| (u.name.trim().to_owned(), u.password.clone()))
                 .collect(),
             lan_peers: self.lan_peers,
+            allowed_peers: net::parse_peer_ranges(&self.allowed_peers).expect("validated"),
+            denied_peers: net::parse_peer_ranges(&self.denied_peers).expect("validated"),
+            max_sessions: (self.max_sessions != 0).then_some(self.max_sessions as usize),
+            max_sessions_per_ip: self.max_sessions_per_ip as usize,
+            max_sessions_per_user: self.max_sessions_per_user as usize,
+            max_failed_logins: self.max_failed_logins,
+            warnings: self.warnings(),
             api: self.api_settings()?,
             realm: self.realm.trim().to_owned(),
             relay_ports,
@@ -545,9 +661,52 @@ impl Config {
         })
     }
 
-    /// Parses a config from TOML text. Missing fields fall back to defaults.
+    /// Parses a config from TOML text. Missing fields fall back to defaults,
+    /// settings this version does not know are ignored.
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         Ok(toml::from_str(text)?)
+    }
+
+    /// Like [`Config::from_toml`], but a setting this version does not know
+    /// is an error: more often than not it is a known one misspelled, and a
+    /// server that quietly runs without it is worse than one that says so.
+    pub fn from_toml_strict(text: &str) -> Result<Self, String> {
+        let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut unknown = unknown_settings(&table);
+        if let Some(problem) = unknown.pop() {
+            return Err(problem);
+        }
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    /// Reads as much of `text` as makes sense: every setting that is known
+    /// and has a usable value. The rest is left at its default and listed.
+    /// `None` if `text` is not TOML at all.
+    pub fn salvage(text: &str) -> Option<(Self, Vec<String>)> {
+        let file: toml::Table = toml::from_str(text).ok()?;
+        let mut problems = unknown_settings(&file);
+        let known = known_settings();
+        let mut kept = toml::Table::new();
+        for (key, value) in file {
+            if !known.contains(&key.as_str()) {
+                continue;
+            }
+            // Does this setting alone go through?
+            let mut alone = toml::Table::new();
+            alone.insert(key.clone(), value.clone());
+            match alone.try_into::<Config>() {
+                Ok(_) => {
+                    kept.insert(key, value);
+                }
+                Err(e) => problems.push(format!(
+                    "`{key}` has a value that can't be used ({}); the default is used instead",
+                    first_line(&e.to_string())
+                )),
+            }
+        }
+        // Without a password of its own, the file gets a fresh random one.
+        let config = kept.try_into::<Config>().ok()?;
+        Some((config, problems))
     }
 
     pub fn to_toml(&self) -> String {
@@ -559,75 +718,224 @@ impl Config {
              # TURN over TLS: set tls_cert and tls_key (PEM files) and domain.\n\
              # yourfile_mode: alongside | instead | always (yourfile.here setup links).\n\
              # lan_peers: auto | allow | deny (may sessions relay to local-network addresses?).\n\
+             # allowed_peers / denied_peers: addresses sessions may always / never reach,\n\
+             #   e.g. [\"192.168.7.0/24\", \"203.0.113.9:10000-20000\"].\n\
+             # max_sessions: 0 = automatic. max_sessions_per_ip, max_sessions_per_user,\n\
+             #   max_failed_logins (per minute and address): 0 = no limit.\n\
              # api_listen = \"127.0.0.1:3480\" turns on the local API (sessions, /metrics).\n\
              # log_dir = \"/var/log/yourturn\" also writes the log to a file per day.\n\
              # More users: add [[users]] tables with `name` and `password`.\n\n{body}"
         )
     }
 
-    /// Loads the config at `path`. If the file does not exist, a new one with
-    /// fresh defaults (and a random password) is written so credentials stay
-    /// the same across restarts.
+    /// Loads the config at `path`, or writes a new one with fresh defaults
+    /// (and a random password) if there is none, so credentials stay the
+    /// same across restarts.
+    ///
+    /// A file with a mistake in it is an error and is left as it is: the
+    /// server must not start with other settings than the ones its owner
+    /// wrote down. For the command line, where somebody reads the error.
     pub fn load_or_create(path: &Path) -> anyhow::Result<LoadOutcome> {
         match fs::read_to_string(path) {
-            Ok(text) => match Self::from_toml(&text) {
+            Ok(text) => match Self::from_toml_strict(&text) {
                 Ok(config) => Ok(LoadOutcome {
                     config,
                     created: false,
                     warning: None,
                 }),
-                Err(e) => {
-                    // Keep the broken file for the user and start fresh.
-                    let backup = path.with_extension("toml.bak");
-                    let _ = fs::rename(path, &backup);
-                    let config = Self::default();
-                    let save_result = config.save(path);
-                    Ok(LoadOutcome {
-                        config,
-                        created: save_result.is_ok(),
-                        warning: Some(format!(
-                            "Config file was invalid ({e}); it was moved to {} and defaults were restored.",
-                            backup.display()
-                        )),
-                    })
-                }
+                Err(problem) => Err(anyhow::anyhow!(
+                    "the settings file {} has a mistake in it: {}\nFix it, or reset it with \
+                     `yourturn config reset` (which makes a new password).",
+                    path.display(),
+                    problem.trim_end()
+                )),
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let config = Self::default();
-                let warning = config
-                    .save(path)
-                    .err()
-                    .map(|e| format!("Could not save config file: {e:#}"));
-                Ok(LoadOutcome {
-                    created: warning.is_none(),
-                    config,
-                    warning,
-                })
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::create(path)),
             Err(e) => {
                 Err(e).with_context(|| format!("could not read config file {}", path.display()))
             }
         }
     }
 
+    /// Like [`Config::load_or_create`], for the apps, where nobody can fix
+    /// a file by hand first: of a file with mistakes, everything usable is
+    /// kept, the rest is replaced by defaults and listed in the warning.
+    /// The file is rewritten that way, and the file as it was is kept next
+    /// to it (`config.toml.bak`).
+    pub fn load_or_repair(path: &Path) -> anyhow::Result<LoadOutcome> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::create(path)),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("could not read config file {}", path.display()))
+            }
+        };
+        let (config, problems) = match Self::salvage(&text) {
+            Some((config, problems)) if problems.is_empty() => {
+                return Ok(LoadOutcome {
+                    config,
+                    created: false,
+                    warning: None,
+                })
+            }
+            Some(salvaged) => salvaged,
+            None => (
+                Self::default(),
+                vec![
+                    "it could not be read at all; every setting is back at its default, \
+                      with a new password"
+                        .to_owned(),
+                ],
+            ),
+        };
+        // The file is put right, so that this is said once and the command
+        // line reads it too: but only with a copy of the original in hand.
+        let backup = path.with_extension("toml.bak");
+        let kept = fs::copy(path, &backup).is_ok();
+        let rewritten = kept && config.save(path).is_ok();
+        Ok(LoadOutcome {
+            config,
+            created: false,
+            warning: Some(format!(
+                "The settings file had mistakes in it: {}.{}",
+                problems.join("; "),
+                if rewritten {
+                    format!(
+                        " It has been corrected; the file as it was is kept as {}.",
+                        backup.display()
+                    )
+                } else {
+                    String::new()
+                }
+            )),
+        })
+    }
+
+    fn create(path: &Path) -> LoadOutcome {
+        let config = Self::default();
+        let warning = config
+            .save(path)
+            .err()
+            .map(|e| format!("Could not save config file: {e:#}"));
+        LoadOutcome {
+            created: warning.is_none(),
+            config,
+            warning,
+        }
+    }
+
     /// Writes the config atomically. On Unix the file is only readable by the
-    /// current user because it contains credentials.
+    /// current user, from the moment it exists: it contains credentials.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        use std::io::Write as _;
+
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)
                 .with_context(|| format!("could not create directory {}", dir.display()))?;
         }
         let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, self.to_toml())
-            .with_context(|| format!("could not write {}", tmp.display()))?;
+        // Not what somebody else may have put there.
+        let _ = fs::remove_file(&tmp);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let written = options
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(self.to_toml().as_bytes())?;
+                file.sync_all()
+            })
+            .with_context(|| format!("could not write {}", tmp.display()));
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
         fs::rename(&tmp, path).with_context(|| format!("could not write {}", path.display()))?;
         Ok(())
     }
+}
+
+/// The names of all settings.
+fn known_settings() -> Vec<&'static str> {
+    static KNOWN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    KNOWN
+        .get_or_init(|| {
+            toml::Table::try_from(Config::default())
+                .map(|table| table.keys().cloned().collect())
+                .unwrap_or_default()
+        })
+        .iter()
+        .map(String::as_str)
+        .collect()
+}
+
+/// What is in `table` that is no setting, each with the setting that was
+/// probably meant.
+fn unknown_settings(table: &toml::Table) -> Vec<String> {
+    let known = known_settings();
+    let mut problems = Vec::new();
+    for key in table.keys() {
+        if !known.contains(&key.as_str()) {
+            problems.push(match closest(key, &known) {
+                Some(meant) => format!("unknown setting `{key}` (did you mean `{meant}`?)"),
+                None => format!("unknown setting `{key}`"),
+            });
+        }
+    }
+    if let Some(toml::Value::Array(users)) = table.get("users") {
+        for user in users.iter().filter_map(toml::Value::as_table) {
+            for key in user.keys() {
+                if key != "name" && key != "password" {
+                    problems.push(format!(
+                        "unknown setting `{key}` of a user (a user has a `name` and a `password`)"
+                    ));
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// The known name closest to `word`, if one is close.
+fn closest<'a>(word: &str, known: &[&'a str]) -> Option<&'a str> {
+    let word = word.to_ascii_lowercase().replace('-', "_");
+    known
+        .iter()
+        .map(|name| (edit_distance(&word, name), *name))
+        .filter(|(distance, name)| *distance <= 2.max(name.len() / 4))
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, name)| name)
+}
+
+/// How many letters have to be added, removed or changed to turn `a` into
+/// `b`.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let current = row[j + 1];
+            row[j + 1] = (previous + usize::from(ca != *cb))
+                .min(row[j] + 1)
+                .min(current + 1);
+            previous = current;
+        }
+    }
+    row[b.len()]
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
 }
 
 /// Result of [`Config::load_or_create`].
@@ -975,21 +1283,149 @@ mod tests {
         cfg.users.pop();
         assert!(cfg.validate().is_ok());
 
-        // Away from this computer, the API needs a token.
+        // Away from this computer, the API needs a token, and one that
+        // can't be found by trying.
         cfg.api_listen = "0.0.0.0:3480".into();
         assert_eq!(cfg.validate().unwrap_err().field, Field::Api);
-        cfg.api_token = "a-long-token".into();
-        assert_eq!(
-            cfg.resolve_with(|_| Some("192.168.1.5".parse().unwrap()))
-                .unwrap()
-                .api
-                .unwrap()
-                .token
-                .as_deref(),
-            Some("a-long-token")
-        );
+        cfg.api_token = "short-token".into();
+        assert_eq!(cfg.validate().unwrap_err().field, Field::Api);
+        cfg.api_token = "a-long-token-1234".into();
+        let rc = cfg
+            .resolve_with(|_| Some("192.168.1.5".parse().unwrap()))
+            .unwrap();
+        assert_eq!(rc.api.unwrap().token.as_deref(), Some("a-long-token-1234"));
+        // It works, but its owner is told that the token travels in the
+        // clear.
+        assert!(rc.warnings.iter().any(|w| w.contains("unencrypted")));
+        // On this computer a short token will do.
+        cfg.api_listen = "127.0.0.1:3480".into();
+        cfg.api_token = "x".into();
+        assert!(cfg.validate().is_ok());
         cfg.api_listen = "not an address".into();
         assert_eq!(cfg.validate().unwrap_err().field, Field::Api);
+    }
+
+    #[test]
+    fn peer_lists_and_limits() {
+        let mut cfg = Config {
+            allowed_peers: vec!["192.168.7.0/24".into(), " 203.0.113.9:10000-20000 ".into()],
+            denied_peers: vec!["198.51.100.0/24".into(), String::new()],
+            max_sessions: 300,
+            max_sessions_per_user: 4,
+            ..Config::default()
+        };
+        let text = cfg.to_toml();
+        assert!(
+            text.contains("allowed_peers = [") && text.contains("max_sessions = 300"),
+            "{text}"
+        );
+        assert_eq!(Config::from_toml_strict(&text).unwrap(), cfg);
+        let rc = cfg
+            .resolve_with(|_| Some("192.168.1.5".parse().unwrap()))
+            .unwrap();
+        assert_eq!(rc.allowed_peers.len(), 2);
+        assert_eq!(rc.denied_peers.len(), 1, "empty entries are skipped");
+        assert!(rc.allowed_peers[1].contains("203.0.113.9:15000".parse().unwrap()));
+        assert_eq!(rc.max_sessions, Some(300));
+        assert_eq!(
+            (rc.max_sessions_per_ip, rc.max_sessions_per_user),
+            (DEFAULT_MAX_SESSIONS_PER_IP as usize, 4)
+        );
+        assert_eq!(rc.max_failed_logins, DEFAULT_MAX_FAILED_LOGINS);
+        // Automatic unless set.
+        let rc = Config::default()
+            .resolve_with(|_| Some("192.168.1.5".parse().unwrap()))
+            .unwrap();
+        assert_eq!(rc.max_sessions, None);
+        assert!(rc.allowed_peers.is_empty() && rc.denied_peers.is_empty());
+
+        cfg.denied_peers.push("example.com".into());
+        let error = cfg.validate().unwrap_err();
+        assert_eq!(error.field, Field::Peers);
+        assert!(error.message.contains("denied_peers"), "{error}");
+        assert!(error.message.contains("example.com"), "{error}");
+    }
+
+    #[test]
+    fn weak_secrets_are_pointed_out() {
+        let user = |name: &str, password: &str| User {
+            name: name.into(),
+            password: password.into(),
+        };
+        assert!(Config::default().warnings().is_empty());
+        let cfg = Config {
+            password: "1234".into(),
+            users: vec![user("phone", "x"), user("laptop", "long-enough-password")],
+            shared_secret: "eight-ch".into(),
+            ..Config::default()
+        };
+        // Still accepted: it is the owner's server.
+        assert!(cfg.validate().is_ok());
+        let warnings = cfg.warnings();
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].contains("\"yourturn\""), "{warnings:?}");
+        assert!(warnings[1].contains("phone") && !warnings[1].contains("laptop"));
+        assert!(warnings[2].contains("shared secret"));
+        // No warning repeats a secret.
+        assert!(!warnings
+            .iter()
+            .any(|w| w.contains("1234") || w.contains("eight-ch")));
+    }
+
+    #[test]
+    fn a_misspelled_setting_is_an_error() {
+        for (text, expect) in [
+            ("lan_peer = \"deny\"", "did you mean `lan_peers`?"),
+            ("api_tokn = \"x\"", "did you mean `api_token`?"),
+            ("Port = 3479", "did you mean `port`?"),
+            ("max-sessions = 10", "did you mean `max_sessions`?"),
+            (
+                "[[user]]\nname = \"a\"\npassword = \"b\"",
+                "did you mean `users`?",
+            ),
+            (
+                "[[users]]\nname = \"a\"\npasword = \"b\"",
+                "`pasword` of a user",
+            ),
+            (
+                "something_else_entirely = 1",
+                "unknown setting `something_else_entirely`",
+            ),
+            ("port = 70000", "70000"),
+            ("tcp = \"yes\"", "tcp"),
+            ("this is = = not toml", "expected"),
+        ] {
+            let error = Config::from_toml_strict(text).unwrap_err();
+            assert!(error.contains(expect), "{text:?} -> {error}");
+        }
+        assert!(Config::from_toml_strict("port = 3479\nlan_peers = \"deny\"").is_ok());
+        assert!(Config::from_toml_strict("").is_ok());
+    }
+
+    #[test]
+    fn what_can_be_read_of_a_file_with_mistakes_is_kept() {
+        let text = "port = 70000\nusername = \"alice\"\npassword = \"keep-this-password\"\n\
+                    lan_peer = \"deny\"\nlisten_address = \"127.0.0.1\"\ntcp = \"yes\"\n\
+                    [[users]]\nname = \"phone\"\npassword = \"pw-1\"\n";
+        let (config, problems) = Config::salvage(text).unwrap();
+        assert_eq!(config.username, "alice");
+        assert_eq!(config.password, "keep-this-password");
+        assert_eq!(config.listen_address, "127.0.0.1");
+        assert_eq!(config.users.len(), 1);
+        // What could not be used is back at its default, and said.
+        assert_eq!(config.port, DEFAULT_PORT);
+        assert!(config.tcp);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("`lan_peer`")));
+        assert!(problems.iter().any(|p| p.contains("`port`")));
+        assert!(problems.iter().any(|p| p.contains("`tcp`")));
+        // A good file has no problems.
+        let good = Config::default();
+        assert_eq!(
+            Config::salvage(&good.to_toml()).unwrap(),
+            (good, Vec::new())
+        );
+        assert!(Config::salvage("this is = = not toml").is_none());
     }
 
     #[test]
@@ -1031,7 +1467,7 @@ mod tests {
     }
 
     #[test]
-    fn load_or_create_persists_and_recovers() {
+    fn load_or_create_persists_and_never_replaces_a_file() {
         let dir = std::env::temp_dir().join(format!("yourturn-test-{}", generate_password(8)));
         let path = dir.join("config.toml");
 
@@ -1043,12 +1479,64 @@ mod tests {
             first.config, second.config,
             "password must be stable across loads"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "only its owner reads the file");
+        }
 
+        // A mistake in the file is said, and the file stays as it is: no
+        // new password, no other settings.
+        for mistake in [
+            "port = 70000\n",
+            "lan_peer = \"deny\"\n",
+            "this is = = not toml",
+        ] {
+            let text = format!("{}{mistake}", first.config.to_toml());
+            fs::write(&path, &text).unwrap();
+            let error = format!("{:#}", Config::load_or_create(&path).unwrap_err());
+            assert!(error.contains("has a mistake in it"), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            assert!(!path.with_extension("toml.bak").exists());
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_apps_repair_a_file_and_keep_the_original() {
+        let dir = std::env::temp_dir().join(format!("yourturn-test-{}", generate_password(8)));
+        let path = dir.join("config.toml");
+        let backup = path.with_extension("toml.bak");
+
+        let first = Config::load_or_repair(&path).unwrap();
+        assert!(first.created && first.warning.is_none());
+        assert_eq!(Config::load_or_repair(&path).unwrap().config, first.config);
+        assert!(!backup.exists());
+
+        let text = format!(
+            "{}port = 70000\n",
+            first.config.to_toml().replace("port = 3478\n", "")
+        );
+        fs::write(&path, &text).unwrap();
+        let repaired = Config::load_or_repair(&path).unwrap();
+        let warning = repaired.warning.expect("the mistake is said");
+        assert!(warning.contains("`port`"), "{warning}");
+        // Everything else is as it was, the password included.
+        assert_eq!(repaired.config, first.config);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), text);
+        // The file is right again: said once, and the command line reads it.
+        let again = Config::load_or_repair(&path).unwrap();
+        assert!(again.warning.is_none());
+        assert_eq!(Config::load_or_create(&path).unwrap().config, first.config);
+
+        // Nothing readable at all: defaults, and still a copy of the file.
         fs::write(&path, "this is = = not toml").unwrap();
-        let recovered = Config::load_or_create(&path).unwrap();
+        let recovered = Config::load_or_repair(&path).unwrap();
         assert!(recovered.warning.is_some());
-        assert!(path.with_extension("toml.bak").exists());
         assert!(recovered.config.validate().is_ok());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "this is = = not toml");
 
         let _ = fs::remove_dir_all(dir);
     }

@@ -37,6 +37,10 @@ const DEFAULT_RELAY_RANGE: (u16, u16) = (49152, 65535);
 /// How often the address preview is refreshed while the server is off. (A
 /// running server follows the network by itself.)
 const NETWORK_REFRESH: Duration = Duration::from_secs(5);
+/// Changed settings are written to the settings file this long after the
+/// last change, so that nothing is lost if the app does not get to close
+/// properly.
+const AUTOSAVE_DELAY: Duration = Duration::from_millis(1500);
 /// Most sessions listed on the home screen.
 const MAX_SESSION_ROWS: usize = 30;
 
@@ -136,6 +140,11 @@ pub(crate) struct App {
     tray: Option<tray::Tray>,
     /// Quit was chosen: let the window close even with the server on.
     quitting: bool,
+    /// The settings as last seen changed, and when that was.
+    edited: Option<(Config, Instant)>,
+    /// The lists of peers that are always and never reachable, as typed.
+    allowed_peers_text: String,
+    denied_peers_text: String,
 }
 
 impl App {
@@ -146,11 +155,15 @@ impl App {
         let repaint = ctx.clone();
         let controller = Controller::new(move || repaint.request_repaint())?;
 
+        let mut load_warning = None;
         let config = match &config_path {
-            Some(path) => match Config::load_or_create(path) {
+            // A settings file with mistakes is repaired here: there is
+            // nobody to edit it by hand before the app opens.
+            Some(path) => match Config::load_or_repair(path) {
                 Ok(outcome) => {
                     if let Some(w) = outcome.warning {
                         log::warn!("{w}");
+                        load_warning = Some("Settings file repaired: see Logs");
                     }
                     outcome.config
                 }
@@ -186,7 +199,16 @@ impl App {
             qr_cache: None,
             tray: tray::Tray::new(ctx, ICON_PNG),
             quitting: false,
+            edited: None,
+            allowed_peers_text: String::new(),
+            denied_peers_text: String::new(),
         };
+        app.allowed_peers_text = app.config.allowed_peers.join(", ");
+        app.denied_peers_text = app.config.denied_peers.join(", ");
+        if let Some(warning) = load_warning {
+            app.page = Page::Settings;
+            app.notify(NoticeKind::Error, warning);
+        }
         app.refresh_network();
         let log_dir = app.config.log_dir.trim();
         if !log_dir.is_empty() {
@@ -216,6 +238,30 @@ impl App {
                 Ok(()) => self.saved_config = self.config.clone(),
                 Err(e) => log::warn!("Could not save settings: {e:#}"),
             }
+        }
+    }
+
+    /// Writes changed settings to the file a moment after the last change.
+    /// Settings that do not make sense yet (an address typed half-way)
+    /// wait until they do.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        if self.config == self.saved_config {
+            self.edited = None;
+            return;
+        }
+        let changed_at = match &self.edited {
+            Some((seen, at)) if *seen == self.config => *at,
+            _ => {
+                let now = Instant::now();
+                self.edited = Some((self.config.clone(), now));
+                now
+            }
+        };
+        let waited = changed_at.elapsed();
+        if waited < AUTOSAVE_DELAY {
+            ctx.request_repaint_after(AUTOSAVE_DELAY - waited);
+        } else if self.config.validate().is_ok() {
+            self.save_config();
         }
     }
 
@@ -474,9 +520,8 @@ impl App {
                     ui.allocate_ui(egui::vec2(text_width, 38.0), |ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            let user = s.user.as_deref().map(logging::printable);
                             let who =
-                                format!("{} · {}", user.as_deref().unwrap_or("…"), s.client.ip());
+                                format!("{} · {}", logging::printable(&s.user), s.client.ip());
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(who).font(semibold(13.0)).color(p.text),
@@ -736,6 +781,33 @@ impl App {
                     .font(regular(12.0))
                     .color(p.muted),
             );
+
+            for (label, help, hint, text, list) in [
+                (
+                    "Always reachable (optional)",
+                    "Addresses devices may always reach through the relay, whatever is chosen \
+                     above. An IP address or a network, with ports if you like; separate \
+                     several with commas. Example: 192.168.7.0/24, 203.0.113.9:10000-20000",
+                    "e.g. 192.168.7.0/24, 203.0.113.9:10000-20000",
+                    &mut self.allowed_peers_text,
+                    &mut self.config.allowed_peers,
+                ),
+                (
+                    "Never reachable (optional)",
+                    "Addresses devices may never reach through the relay. Same form as above.",
+                    "e.g. 198.51.100.0/24",
+                    &mut self.denied_peers_text,
+                    &mut self.config.denied_peers,
+                ),
+            ] {
+                *list = split_list(text);
+                let problem = net::parse_peer_ranges(list).err();
+                field_label(ui, &p, label, help);
+                text_field(ui, &p, text, hint, problem.is_some());
+                if let Some(problem) = problem {
+                    ui.label(RichText::new(problem).font(regular(12.0)).color(p.danger));
+                }
+            }
 
             // Behind a router, random relay ports can't be forwarded.
             if let Some(hint) = self
@@ -1088,6 +1160,7 @@ impl eframe::App for App {
 
         screens::show(self, ui, &status);
         yourfile_panel::show(self, ui.ctx(), &status);
+        self.autosave(ui.ctx());
 
         if status.is_running() || status.is_busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -1107,6 +1180,15 @@ impl Drop for App {
         self.save_config();
         // `controller` is dropped right after this and stops the server.
     }
+}
+
+/// The entries of a list typed with commas (or spaces, or lines) between
+/// them.
+fn split_list(text: &str) -> Vec<String> {
+    text.split([',', ';', '\n'])
+        .flat_map(str::split_whitespace)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// `192.168.1.5 — wlan0`, with a note for VPN and virtual interfaces.

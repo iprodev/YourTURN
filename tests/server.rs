@@ -40,6 +40,13 @@ fn config(port: u16) -> RuntimeConfig {
         password: "wonderland".into(),
         users: Vec::new(),
         lan_peers: LanPeers::Auto,
+        allowed_peers: Vec::new(),
+        denied_peers: Vec::new(),
+        max_sessions: None,
+        max_sessions_per_ip: 0,
+        max_sessions_per_user: 0,
+        max_failed_logins: 0,
+        warnings: Vec::new(),
         api: None,
         realm: "yourturn".into(),
         relay_ports: None,
@@ -571,6 +578,7 @@ async fn relays_data_over_tls() {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -710,15 +718,12 @@ async fn sessions_are_listed_and_can_be_disconnected() {
     let relay = c.allocate().await.unwrap();
     let relay_addr = relay.local_addr().unwrap();
 
-    // The user name follows within a moment.
-    eventually("the session and its user", || {
-        server.sessions().first().is_some_and(|s| s.user.is_some())
-    })
-    .await;
+    // The session is there, with its user, the moment the client has its
+    // relay.
     let sessions = server.sessions();
     assert_eq!(sessions.len(), 1);
     let session = &sessions[0];
-    assert_eq!(session.user.as_deref(), Some("alice"));
+    assert_eq!(session.user, "alice");
     assert_eq!(session.client, local);
     assert_eq!(session.relay_addr, relay_addr);
     assert_eq!(session.transport, yourturn::server::Transport::Udp);
@@ -851,6 +856,161 @@ async fn a_public_relay_does_not_reach_this_computer() {
     }
 }
 
+/// What is listed under `allowed_peers` is reachable whatever the other
+/// rules say; what is listed under `denied_peers` never is.
+#[tokio::test]
+async fn listed_peers_are_always_or_never_reachable() {
+    // Two things on this computer; a public relay reaches neither.
+    let allowed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cfg = RuntimeConfig {
+        relay_ip: "203.0.113.9".parse().unwrap(),
+        allowed_peers: vec![
+            format!("127.0.0.1:{}", allowed.local_addr().unwrap().port())
+                .parse()
+                .unwrap(),
+        ],
+        ..config(free_port())
+    };
+    let server = TurnServer::start(&cfg).await.unwrap();
+    let c = client(server.local_addr(), "alice", "wonderland").await;
+    let relay = c.allocate().await.unwrap();
+    let relay_port = relay.local_addr().unwrap().port();
+    let mut buf = [0u8; 64];
+
+    relay
+        .send_to(b"hello", allowed.local_addr().unwrap())
+        .await
+        .unwrap();
+    relay
+        .send_to(b"hello", other.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), allowed.recv_from(&mut buf))
+        .await
+        .expect("the listed address is reachable")
+        .unwrap();
+    assert_eq!(&buf[..n], b"hello");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), other.recv_from(&mut buf))
+            .await
+            .is_err(),
+        "only the listed port is"
+    );
+    // And back.
+    allowed
+        .send_to(b"welcome", (LOCALHOST, relay_port))
+        .await
+        .unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
+        .await
+        .expect("the answer comes back")
+        .unwrap();
+    assert_eq!(&buf[..n], b"welcome");
+    assert_eq!(server.stats().blocked_packets, 1);
+    c.close().await.unwrap();
+    server.stop().await.unwrap();
+
+    // A relay for this computer reaches everything on it, except what is
+    // denied.
+    let denied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cfg = RuntimeConfig {
+        denied_peers: vec![format!("127.0.0.1:{}", denied.local_addr().unwrap().port())
+            .parse()
+            .unwrap()],
+        ..config(free_port())
+    };
+    let server = TurnServer::start(&cfg).await.unwrap();
+    let c = client(server.local_addr(), "alice", "wonderland").await;
+    let relay = c.allocate().await.unwrap();
+    let relay_port = relay.local_addr().unwrap().port();
+    relay
+        .send_to(b"hello", denied.local_addr().unwrap())
+        .await
+        .unwrap();
+    relay
+        .send_to(b"hello", other.local_addr().unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), other.recv_from(&mut buf))
+        .await
+        .expect("an address that is not listed is reachable")
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), denied.recv_from(&mut buf))
+            .await
+            .is_err(),
+        "a packet reached a denied address"
+    );
+    // Nothing a denied address sends is passed on either.
+    denied
+        .send_to(b"psst", (LOCALHOST, relay_port))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), relay.recv_from(&mut buf))
+            .await
+            .is_err()
+    );
+    assert_eq!(server.stats().blocked_packets, 2);
+    c.close().await.unwrap();
+    server.stop().await.unwrap();
+}
+
+/// What else runs on the server computer is none of a session's business:
+/// packets to the computer's own address never pass a firewall.
+#[tokio::test]
+async fn a_public_relay_does_not_reach_the_computers_own_address() {
+    // An address of this computer that is not 127.0.0.1, if it has one
+    // that can be used.
+    let mut service = None;
+    for own in yourturn::net::own_addresses() {
+        let usable = matches!(own, IpAddr::V4(v4) if !v4.is_link_local());
+        if !usable {
+            continue;
+        }
+        if let Ok(socket) = UdpSocket::bind((own, 0)).await {
+            service = Some((own, socket));
+            break;
+        }
+    }
+    let Some((own, service)) = service else {
+        return;
+    };
+    let service_addr = service.local_addr().unwrap();
+    for allowed in [false, true] {
+        let cfg = RuntimeConfig {
+            listen_ip: "0.0.0.0".parse().unwrap(),
+            relay_ip: "203.0.113.9".parse().unwrap(),
+            // Even where local networks are reachable.
+            lan_peers: LanPeers::Allow,
+            allowed_peers: if allowed {
+                vec![service_addr.to_string().parse().unwrap()]
+            } else {
+                Vec::new()
+            },
+            ..config(free_port())
+        };
+        let server = TurnServer::start(&cfg).await.unwrap();
+        let port = server.local_addr().port();
+        let c = client((LOCALHOST, port).into(), "alice", "wonderland").await;
+        let relay = c.allocate().await.unwrap();
+        relay.send_to(b"let me in", service_addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let arrived = tokio::time::timeout(Duration::from_millis(500), service.recv_from(&mut buf))
+            .await
+            .is_ok();
+        assert_eq!(server.stats().blocked_packets, u64::from(!allowed));
+        // (Whether an allowed packet arrives is up to the system: a
+        // firewall on Windows may have its own opinion.)
+        if !allowed || cfg!(unix) {
+            assert_eq!(arrived, allowed, "own address {own}, listed: {allowed}");
+        }
+        c.close().await.unwrap();
+        server.stop().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn every_user_has_a_password_of_their_own() {
     let cfg = RuntimeConfig {
@@ -880,10 +1040,7 @@ async fn every_user_has_a_password_of_their_own() {
     // The session list says who is who.
     let c = client(server.local_addr(), "laptop", "pw-of-the-laptop").await;
     let _relay = c.allocate().await.unwrap();
-    eventually("the user name", || {
-        server.sessions().first().and_then(|s| s.user.clone()) == Some("laptop".into())
-    })
-    .await;
+    assert_eq!(server.sessions()[0].user, "laptop");
     c.close().await.unwrap();
     server.stop().await.unwrap();
 }
@@ -976,10 +1133,6 @@ async fn the_api_lists_and_disconnects_sessions() {
 
     let c = client(server.local_addr(), "alice", "wonderland").await;
     let _relay = c.allocate().await.unwrap();
-    eventually("the user name", || {
-        server.sessions().first().is_some_and(|s| s.user.is_some())
-    })
-    .await;
 
     let (code, body) = request(api, None, "GET", "/status").await.unwrap();
     assert_eq!(code, 200, "{body}");
@@ -1042,6 +1195,31 @@ async fn the_api_lists_and_disconnects_sessions() {
     TcpListener::bind(api).await.expect("API port released");
 }
 
+/// Connections that are opened and then say nothing must not keep the API
+/// from answering (they did, up to 0.4.0: sixteen were enough).
+#[tokio::test]
+async fn idle_connections_do_not_block_the_api() {
+    use yourturn::api::request;
+    let cfg = RuntimeConfig {
+        api: Some(ApiSettings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: None,
+        }),
+        ..config(free_port())
+    };
+    let server = TurnServer::start(&cfg).await.unwrap();
+    let api = server.api_addr().unwrap();
+    let mut idle = Vec::new();
+    for _ in 0..100 {
+        idle.push(TcpStream::connect(api).await.unwrap());
+    }
+    for _ in 0..3 {
+        let (code, body) = request(api, None, "GET", "/status").await.unwrap();
+        assert_eq!(code, 200, "{body}");
+    }
+    server.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn the_api_asks_for_its_token() {
     use yourturn::api::request;
@@ -1102,8 +1280,6 @@ async fn a_user_name_cannot_forge_log_lines() {
     yourturn::logging::init(false, false);
     let server = TurnServer::start(&config(free_port())).await.unwrap();
     let name = "eve\n23:59:59 INFO  New relay session: user \"admin\"\u{1b}[2J";
-    // (Only a few rejected logins a minute are logged; the other tests of
-    // this file cause one.)
     let c = client(server.local_addr(), name, "whatever").await;
     assert!(c.allocate().await.is_err());
     c.close().await.unwrap();
@@ -1112,7 +1288,7 @@ async fn a_user_name_cannot_forge_log_lines() {
     let log = yourturn::logging::text();
     let line = log
         .lines()
-        .find(|l| l.contains("Rejected unknown user \"eve"))
+        .find(|l| l.contains("Rejected login of user \"eve"))
         .unwrap_or_else(|| panic!("the rejected login is logged:\n{log}"));
     assert!(
         line.contains("eve\\n23:59:59 INFO  New relay session: user \"admin\"\\u{1b}[2J"),

@@ -1,12 +1,13 @@
 //! # YourTURN
 //!
 //! A standalone WebRTC TURN/STUN server with a one-click desktop GUI and a
-//! command-line interface, built on the pure-Rust `turn` crate.
+//! command-line interface.
 //!
 //! The library is split into a UI-independent core
 //! ([`config`], [`net`], [`auth`], [`server`], [`relay`], [`stream`], [`api`],
-//! [`controller`], [`info`], [`logging`], [`yourfile`]) and the two front ends ([`cli`] and, with the `gui` feature,
-//! `gui`). Both binaries call [`app::run`].
+//! [`controller`], [`info`], [`logging`], [`yourfile`]), the TURN protocol
+//! [`engine`] underneath it, and the two front ends ([`cli`] and, with the
+//! `gui` feature, `gui`). Both binaries call [`app::run`].
 
 pub mod api;
 pub mod app;
@@ -14,6 +15,7 @@ pub mod auth;
 pub mod cli;
 pub mod config;
 pub mod controller;
+pub mod engine;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod info;

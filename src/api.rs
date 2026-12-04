@@ -11,8 +11,11 @@
 //! Plain HTTP/1.1, one request per connection, written by hand so the
 //! server needs no web framework. It is off unless `api_listen` is set, and
 //! never shows passwords. Away from 127.0.0.1 it requires a token
-//! (`Authorization: Bearer <token>`).
+//! (`Authorization: Bearer <token>`). There is no TLS here: the token
+//! travels as it is, so anywhere but on a trusted network the API belongs
+//! behind an SSH tunnel or a reverse proxy.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -27,10 +30,16 @@ use crate::config::ApiSettings;
 use crate::info::ServerInfo;
 use crate::server::{SessionInfo, StatsHandle, Transport};
 
-/// Requests served at the same time.
-const MAX_CLIENTS: usize = 16;
-/// A request has to arrive, and its answer to leave, within this time.
+/// Requests served at the same time. One more makes room for itself by
+/// ending the one that has been open longest: connections that just sit
+/// there cannot keep everybody else out.
+const MAX_CLIENTS: usize = 32;
+/// A request has to arrive within this time…
+const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// …and its answer has to have left within this one.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// A wrong token is answered this much later: trying tokens takes time.
+const WRONG_TOKEN_DELAY: Duration = Duration::from_millis(300);
 const MAX_HEAD: usize = 8 * 1024;
 const MAX_BODY: usize = 64 * 1024;
 
@@ -99,6 +108,8 @@ impl Drop for ApiServer {
 async fn accept_loop(listener: TcpListener, state: Arc<State>) {
     // Dropped with this task, which ends the requests still being served.
     let mut clients = JoinSet::new();
+    // The same requests, oldest first.
+    let mut order = VecDeque::new();
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
@@ -108,13 +119,16 @@ async fn accept_loop(listener: TcpListener, state: Arc<State>) {
             }
         };
         while clients.try_join_next().is_some() {}
-        if clients.len() >= MAX_CLIENTS {
-            continue; // closes the connection
+        order.retain(|client: &tokio::task::AbortHandle| !client.is_finished());
+        if order.len() >= MAX_CLIENTS {
+            if let Some(oldest) = order.pop_front() {
+                oldest.abort();
+            }
         }
         let state = Arc::clone(&state);
-        clients.spawn(async move {
+        order.push_back(clients.spawn(async move {
             let _ = tokio::time::timeout(REQUEST_TIMEOUT, serve(stream, &state)).await;
-        });
+        }));
     }
 }
 
@@ -164,10 +178,16 @@ impl Response {
 }
 
 async fn serve(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
-    let response = match read_request(&mut stream).await? {
+    let request = tokio::time::timeout(HEAD_TIMEOUT, read_request(&mut stream))
+        .await
+        .map_err(|_| std::io::ErrorKind::TimedOut)??;
+    let response = match request {
         Ok(request) => respond(state, &request),
         Err(response) => response,
     };
+    if response.status.starts_with("401") {
+        tokio::time::sleep(WRONG_TOKEN_DELAY).await;
+    }
     stream.write_all(&response.to_bytes()).await?;
     stream.shutdown().await
 }
@@ -364,6 +384,8 @@ fn status(state: &State) -> serde_json::Value {
         "received_bytes": stats.received_bytes,
         "relayed_bytes": stats.relayed_bytes,
         "blocked_packets": stats.blocked_packets,
+        "refused_sessions": stats.refused_sessions,
+        "failed_logins": stats.failed_logins,
         "tcp_connections": state.stats.connections(),
         "tcp_refused": state.stats.refused_connections(),
     })
@@ -423,6 +445,18 @@ fn metrics(state: &State) -> String {
         "counter",
         "Packets not relayed because their address is not allowed.",
         &[("", stats.blocked_packets)],
+    );
+    metric(
+        "yourturn_refused_sessions_total",
+        "counter",
+        "Relay sessions refused because a limit was reached.",
+        &[("", stats.refused_sessions)],
+    );
+    metric(
+        "yourturn_failed_logins_total",
+        "counter",
+        "Logins rejected: unknown user, wrong password or expired credentials.",
+        &[("", stats.failed_logins)],
     );
     metric(
         "yourturn_tcp_connections",

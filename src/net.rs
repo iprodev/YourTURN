@@ -445,6 +445,162 @@ fn is_ipv6_link_local(ip: &std::net::Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xffc0) == 0xfe80
 }
 
+/// Every address of this computer's network interfaces, whatever state
+/// they are in. What is sent to one of them never leaves the computer.
+pub fn own_addresses() -> Vec<IpAddr> {
+    let mut list: Vec<IpAddr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| i.ip().to_canonical())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .collect();
+    list.sort();
+    list.dedup();
+    list
+}
+
+/// A set of peer addresses in a list of allowed or denied peers: one
+/// address or a network, optionally only some ports of it.
+///
+/// `192.0.2.7`, `10.0.0.0/8`, `2001:db8::/32`, `192.0.2.7:5000`,
+/// `192.0.2.0/24:10000-20000`, `[2001:db8::1]:443`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PeerRange {
+    network: IpAddr,
+    prefix: u8,
+    /// First and last port; `None` = every port.
+    ports: Option<(u16, u16)>,
+}
+
+impl PeerRange {
+    pub fn contains(&self, peer: SocketAddr) -> bool {
+        if let Some((first, last)) = self.ports {
+            if !(first..=last).contains(&peer.port()) {
+                return false;
+            }
+        }
+        match (self.network, peer.ip().to_canonical()) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u32::from(net) & mask == u32::from(ip) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u128::from(net) & mask == u128::from(ip) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::str::FromStr for PeerRange {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let bad = || {
+            format!(
+                "\"{text}\" is not an address range: write an IP address or a network, \
+                 optionally with ports, like 192.0.2.7, 10.0.0.0/8, 192.0.2.7:5000 or \
+                 [2001:db8::]/32"
+            )
+        };
+        // The address part, and what follows it after a colon.
+        let (address, ports) = if let Some(rest) = text.strip_prefix('[') {
+            let (inside, after) = rest.split_once(']').ok_or_else(bad)?;
+            match after {
+                "" => (inside.to_owned(), None),
+                // `[2001:db8::]/32` and `[2001:db8::]/32:5000` are fine too.
+                _ if after.starts_with('/') => match after.split_once(':') {
+                    Some((prefix, ports)) => (format!("{inside}{prefix}"), Some(ports)),
+                    None => (format!("{inside}{after}"), None),
+                },
+                _ => (
+                    inside.to_owned(),
+                    Some(after.strip_prefix(':').ok_or_else(bad)?),
+                ),
+            }
+        } else if text.matches(':').count() == 1 {
+            let (address, ports) = text.split_once(':').ok_or_else(bad)?;
+            (address.to_owned(), Some(ports))
+        } else {
+            (text.to_owned(), None)
+        };
+        let (ip, prefix) = match address.split_once('/') {
+            Some((ip, prefix)) => (ip, Some(prefix)),
+            None => (address.as_str(), None),
+        };
+        let ip: IpAddr = ip.trim().parse().map_err(|_| bad())?;
+        let ip = ip.to_canonical();
+        let width = if ip.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(prefix) => prefix
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|p| *p <= width)
+                .ok_or_else(bad)?,
+            None => width,
+        };
+        let ports = match ports {
+            None => None,
+            Some(ports) => {
+                let (first, last) = match ports.split_once('-') {
+                    Some((first, last)) => (first, last),
+                    None => (ports, ports),
+                };
+                let first: u16 = first.trim().parse().map_err(|_| bad())?;
+                let last: u16 = last.trim().parse().map_err(|_| bad())?;
+                if first == 0 || first > last {
+                    return Err(bad());
+                }
+                Some((first, last))
+            }
+        };
+        Ok(Self {
+            network: ip,
+            prefix,
+            ports,
+        })
+    }
+}
+
+impl std::fmt::Display for PeerRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let width = if self.network.is_ipv4() { 32 } else { 128 };
+        let mut address = self.network.to_string();
+        if self.prefix != width {
+            address.push_str(&format!("/{}", self.prefix));
+        }
+        match (self.ports, self.network) {
+            (None, _) => f.write_str(&address),
+            (Some(ports), IpAddr::V4(_)) => write!(f, "{address}:{}", port_range(ports)),
+            (Some(ports), IpAddr::V6(_)) => write!(f, "[{address}]:{}", port_range(ports)),
+        }
+    }
+}
+
+fn port_range((first, last): (u16, u16)) -> String {
+    if first == last {
+        first.to_string()
+    } else {
+        format!("{first}-{last}")
+    }
+}
+
+/// Parses a list of address ranges; the error names the entry that is wrong.
+pub fn parse_peer_ranges<S: AsRef<str>>(list: &[S]) -> Result<Vec<PeerRange>, String> {
+    list.iter()
+        .map(|entry| entry.as_ref().trim())
+        .filter(|entry| !entry.is_empty())
+        .map(str::parse)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,6 +810,70 @@ mod tests {
     fn local_addresses_exclude_loopback() {
         for a in local_addresses() {
             assert!(!a.ip.is_loopback());
+        }
+    }
+
+    #[test]
+    fn peer_ranges_are_parsed_and_matched() {
+        let range = |text: &str| text.parse::<PeerRange>().unwrap();
+        let has = |text: &str, peer: &str| range(text).contains(peer.parse().unwrap());
+
+        assert!(has("192.0.2.7", "192.0.2.7:1"));
+        assert!(!has("192.0.2.7", "192.0.2.8:1"));
+        assert!(has("10.0.0.0/8", "10.255.3.4:9"));
+        assert!(!has("10.0.0.0/8", "11.0.0.1:9"));
+        assert!(has("0.0.0.0/0", "198.51.100.7:9"));
+        assert!(!has("0.0.0.0/0", "[2001:db8::1]:9"), "IPv4 only");
+        assert!(has("::/0", "[2001:db8::1]:9"));
+        assert!(has("2001:db8::/32", "[2001:db8:ffff::1]:9"));
+        assert!(!has("2001:db8::/32", "[2001:db9::1]:9"));
+        // An IPv4 address that arrives in its IPv6 form is the same address.
+        assert!(has("192.0.2.0/24", "[::ffff:192.0.2.9]:9"));
+        // Ports.
+        assert!(has("192.0.2.7:5000", "192.0.2.7:5000"));
+        assert!(!has("192.0.2.7:5000", "192.0.2.7:5001"));
+        assert!(has("192.0.2.0/24:10000-20000", "192.0.2.9:15000"));
+        assert!(!has("192.0.2.0/24:10000-20000", "192.0.2.9:9999"));
+        assert!(has("[2001:db8::1]:443", "[2001:db8::1]:443"));
+        assert!(has("[2001:db8::/32]:1-1024", "[2001:db8::7]:53"));
+        assert!(has("[2001:db8::]/32:1-1024", "[2001:db8::7]:53"));
+        assert!(has(" [2001:db8::]/32 ", "[2001:db8::7]:53"));
+
+        for text in [
+            "192.0.2.7",
+            "10.0.0.0/8",
+            "192.0.2.7:5000",
+            "192.0.2.0/24:10000-20000",
+            "2001:db8::/32",
+            "[2001:db8::1]:443",
+            "[2001:db8::/32]:1-1024",
+        ] {
+            assert_eq!(range(text).to_string(), text);
+        }
+        for bad in [
+            "",
+            "example.com",
+            "192.0.2.7/33",
+            "2001:db8::/129",
+            "192.0.2.7:0",
+            "192.0.2.7:99999",
+            "192.0.2.7:20-10",
+            "192.0.2.7:",
+            "[2001:db8::1",
+            "[2001:db8::1]443",
+            "10.0.0.0/x",
+        ] {
+            assert!(bad.parse::<PeerRange>().is_err(), "{bad:?}");
+        }
+        let error = parse_peer_ranges(&["10.0.0.0/8", "nope"]).unwrap_err();
+        assert!(error.contains("\"nope\""), "{error}");
+        assert_eq!(parse_peer_ranges(&["10.0.0.0/8", " "]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn own_addresses_are_real_ones() {
+        for ip in own_addresses() {
+            assert!(!ip.is_loopback() && !ip.is_unspecified(), "{ip}");
         }
     }
 }

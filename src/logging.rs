@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 /// Maximum number of lines kept in memory.
@@ -200,12 +200,12 @@ fn clean(message: &str, own: bool) -> String {
 /// A log file per day: `yourturn-2026-12-02.log`.
 struct DailyFile {
     dir: PathBuf,
-    day: NaiveDate,
+    day: Date,
     file: File,
 }
 
 impl DailyFile {
-    fn open(dir: &Path, day: NaiveDate) -> io::Result<Self> {
+    fn open(dir: &Path, day: Date) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let file = OpenOptions::new()
             .create(true)
@@ -219,8 +219,8 @@ impl DailyFile {
         })
     }
 
-    fn write(&mut self, now: &chrono::DateTime<chrono::Local>, line: &str) -> io::Result<()> {
-        let day = now.date_naive();
+    fn write(&mut self, now: &jiff::Zoned, line: &str) -> io::Result<()> {
+        let day = now.date();
         if day != self.day {
             *self = Self::open(&self.dir, day)?;
         }
@@ -228,13 +228,14 @@ impl DailyFile {
     }
 }
 
-pub fn log_file_name(day: NaiveDate) -> String {
-    format!("yourturn-{}.log", day.format("%Y-%m-%d"))
+pub fn log_file_name(day: Date) -> String {
+    // A date prints as 2026-12-02.
+    format!("yourturn-{day}.log")
 }
 
 /// Deletes daily log files older than [`KEEP_LOG_DAYS`]. Other files in the
 /// directory are left alone.
-fn remove_old_logs(dir: &Path, today: NaiveDate) {
+fn remove_old_logs(dir: &Path, today: Date) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -244,8 +245,9 @@ fn remove_old_logs(dir: &Path, today: NaiveDate) {
             .to_str()
             .and_then(|n| n.strip_prefix("yourturn-"))
             .and_then(|n| n.strip_suffix(".log"))
-            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
-        if day.is_some_and(|day| (today - day).num_days() > KEEP_LOG_DAYS) {
+            .and_then(|d| d.parse::<Date>().ok());
+        let oldest_kept = today.saturating_sub(jiff::Span::new().days(KEEP_LOG_DAYS));
+        if day.is_some_and(|day| day < oldest_kept) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -254,7 +256,7 @@ fn remove_old_logs(dir: &Path, today: NaiveDate) {
 /// Also writes every line to a file per day in `dir`; `None` stops that.
 pub fn set_log_dir(dir: Option<&Path>) -> io::Result<()> {
     let file = match dir {
-        Some(dir) => Some(DailyFile::open(dir, chrono::Local::now().date_naive())?),
+        Some(dir) => Some(DailyFile::open(dir, jiff::Zoned::now().date())?),
         None => None,
     };
     *lock(&logger().file) = file;
@@ -394,7 +396,7 @@ impl Log for Logger {
                 None => return,
             }
         }
-        let now = chrono::Local::now();
+        let now = jiff::Zoned::now();
         let mut message = clean(&record.args().to_string(), own);
         if !own {
             let crate_name = record.target().split("::").next().unwrap_or_default();
@@ -409,7 +411,7 @@ impl Log for Logger {
         if echo || file.is_some() {
             let line = format!(
                 "{} {:<5} {}",
-                now.format("%Y-%m-%d %H:%M:%S"),
+                now.strftime("%Y-%m-%d %H:%M:%S"),
                 record.level(),
                 message
             );
@@ -420,7 +422,10 @@ impl Log for Logger {
                 if let Err(e) = sink.write(&now, &line) {
                     let dir = sink.dir.display().to_string();
                     *file = None;
-                    eprintln!("Could not write the log file in {dir}: {e}. Log files are off.");
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "Could not write the log file in {dir}: {e}. Log files are off."
+                    );
                 }
             }
         }
@@ -435,7 +440,7 @@ impl Log for Logger {
             let seq = buffer.generation;
             buffer.lines.push_back(LogLine {
                 seq,
-                time: now.format("%H:%M:%S").to_string(),
+                time: now.strftime("%H:%M:%S").to_string(),
                 level: record.level(),
                 message,
             });
@@ -499,11 +504,10 @@ mod tests {
     fn daily_files_are_written_and_old_ones_removed() {
         let dir = std::env::temp_dir().join(format!("yourturn-logs-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let today = chrono::Local::now().date_naive();
-        let old = dir.join(log_file_name(
-            today - chrono::Duration::days(KEEP_LOG_DAYS + 1),
-        ));
-        let recent = dir.join(log_file_name(today - chrono::Duration::days(KEEP_LOG_DAYS)));
+        let today = jiff::Zoned::now().date();
+        let days_ago = |days: i64| today.saturating_sub(jiff::Span::new().days(days));
+        let old = dir.join(log_file_name(days_ago(KEEP_LOG_DAYS + 1)));
+        let recent = dir.join(log_file_name(days_ago(KEEP_LOG_DAYS)));
         let other = dir.join("notes.txt");
         for file in [&old, &recent, &other] {
             fs::write(file, "x").unwrap();

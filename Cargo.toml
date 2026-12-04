@@ -2,7 +2,7 @@
 # The crates.io name: `yourturn` there belongs to an unrelated project. The
 # library and the programs keep the name "yourturn" (see [lib] and [[bin]]).
 name = "your-turn"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Hemin Chawroka Yekshava"]
@@ -40,14 +40,19 @@ default = ["gui"]
 gui = ["dep:eframe", "dep:tray-icon"]
 
 [dependencies]
-# TURN/STUN protocol implementation (pure Rust, part of the webrtc-rs project).
-# Pinned: sessions (src/relay.rs) rely on how this version uses its relay
-# sockets. Read that module's notes before moving to another version.
-turn = "=0.17.3"
+# STUN messages and the socket trait of the webrtc-rs project. The TURN
+# protocol engine itself lives in src/engine (taken from that project's
+# `turn` crate, see src/engine/mod.rs).
 stun = "0.17"
-webrtc-util = { version = "0.17", default-features = false, features = ["conn", "vnet"] }
+webrtc-util = { version = "0.17", default-features = false, features = ["conn"] }
 # Needed to wrap the listening and relay sockets (see src/relay.rs).
 async-trait = "0.1"
+# What the engine needs: long-term keys (MD5 is what the protocol asks for),
+# the string preparation of RFC 8489, constant-time comparison, error types.
+md-5 = "0.10"
+precis-profiles = "0.1"
+subtle = "2"
+thiserror = "1"
 # Raises the open-file limit: every connection and session is one.
 rlimit = "0.12"
 # TURN over TLS (`turns:`), with the ring crypto provider (no C toolchain needed).
@@ -62,8 +67,9 @@ directories = "6"
 if-addrs = "0.15"
 log = { version = "0.4", features = ["std"] }
 anyhow = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# Same versions the `turn` crate already uses, so nothing is compiled twice.
+# Local time for the log and for `yourturn credentials`.
+jiff = "0.2"
+# Same versions the webrtc-rs crates already use, so nothing is compiled twice.
 rand = "0.9"
 ring = "0.17"
 base64 = "0.22"
@@ -86,6 +92,9 @@ tray-icon = { version = "0.27", optional = true, default-features = false, featu
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
+# Only its client, to talk to the server in tests/server.rs.
+turn = "0.17"
+tokio = { version = "1.40", features = ["test-util"] }
 # Self-signed certificates for the TURN-over-TLS tests.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 

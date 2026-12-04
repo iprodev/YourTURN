@@ -34,7 +34,7 @@
 - **Copy & paste ready.** TURN/STUN URLs, username, password, a ready `iceServers` JSON array and a JavaScript `RTCPeerConnection` snippet — each one click away.
 - **Live status.** Uptime, traffic in both directions, a log of every session, and the list of devices using the relay right now, each with a **Disconnect** button.
 - **A password for each device.** Any number of users next to the main one; removing one takes the relay away from that device only.
-- **Careful by default.** A relay with a public address does not pass traffic into your local network, connections that do nothing are closed after 20 seconds, a session ends when its connection closes, and nothing a stranger sends can fill or forge the log.
+- **Careful by default.** A relay with a public address does not pass traffic into your local network or to the computer it runs on, addresses that keep guessing passwords are paused, sessions are limited per address, connections that do nothing are closed after 20 seconds, and nothing a stranger sends can slow the server down or fill or forge its log. See [Protection and limits](#protection-and-limits).
 - **Runs in the background.** Closing the window keeps the server running; a tray icon (menu bar on macOS) opens the app, turns the server on or off, or quits.
 - **Full CLI** for servers, scripts and containers (`yourturn start`), with environment-variable support.
 - **Made for servers too:** a [service installer](#running-as-a-linux-service), a [container image](#running-in-docker), a small [local API](#sessions-and-the-local-api) with Prometheus metrics, and a log file per day.
@@ -42,7 +42,7 @@
 - **Public IP detection** via STUN for servers behind NAT or in the cloud, and an optional **relay port range** for firewalls.
 - **One-scan setup for [yourfile.here](https://yourfile.here):** a link and QR code that point yourfile.here at your relay.
 - **Cross-platform:** Windows, macOS (Apple Silicon & Intel), Linux (x86_64 & ARM64), static command-line executables for Linux servers (x86_64, ARM64, ARMv7), and **Android** with a background service.
-- Pure Rust, built on the [`turn`](https://crates.io/crates/turn) crate from the webrtc-rs project.
+- Pure Rust. The TURN protocol engine comes from the [`turn`](https://crates.io/crates/turn) crate of the webrtc-rs project and is kept in this repository (`src/engine`), so the server itself decides how sessions are admitted, limited and ended.
 
 ## Download
 
@@ -153,8 +153,15 @@ Server options (for `start` and `info`) override the saved settings for that run
 | `--api <IP:PORT\|off>` | `YOURTURN_API` | Turns on the [local API](#sessions-and-the-local-api) |
 | `--api-token <TOKEN>` | `YOURTURN_API_TOKEN` | Token for the API; required unless it listens on `127.0.0.1` |
 | `--log-dir <DIR\|none>` | `YOURTURN_LOG_DIR` | Also write the log to `yourturn-YYYY-MM-DD.log` in this directory (kept for 14 days) |
+| `--allow-peer <RANGE>` | `YOURTURN_ALLOWED_PEERS` (comma-separated) | Addresses sessions may always reach; repeat for several. See [What the relay may reach](#what-the-relay-may-reach) |
+| `--deny-peer <RANGE>` | `YOURTURN_DENIED_PEERS` (comma-separated) | Addresses sessions may never reach |
+| `--max-sessions <N>` | `YOURTURN_MAX_SESSIONS` | Most sessions at a time (`0` = automatic). See [Protection and limits](#protection-and-limits) |
+| `--max-sessions-per-ip <N>` | `YOURTURN_MAX_SESSIONS_PER_IP` | Most sessions of one client address (default `256`, `0` = no limit) |
+| `--max-sessions-per-user <N>` | `YOURTURN_MAX_SESSIONS_PER_USER` | Most sessions of one user (default `0` = no limit) |
+| `--max-failed-logins <N>` | `YOURTURN_MAX_FAILED_LOGINS` | Failed logins per minute after which an address is paused (default `30`, `0` = never) |
 | `--save` | | Store the options in the settings file (`start` only) |
 | `-v, --verbose` | | Detailed protocol logs (`start` only) |
+| `--show-password` | | Print the password even when the output is not a terminal (`start` only) |
 | `--config <FILE>` | `YOURTURN_CONFIG` | Use another settings file |
 
 Examples:
@@ -171,7 +178,9 @@ yourturn start --user phone:pw1 --user laptop:pw2   # a password for each device
 yourturn start --api 127.0.0.1:3480              # then: yourturn sessions
 ```
 
-With an auto-detected address, `yourturn start` follows network changes like the app: it keeps running, announces the new address and prints the new connection details.
+With an auto-detected address, `yourturn start` follows network changes like the app: it keeps running, announces the new address and prints the new connection details. With `--public-ip public` it asks for the public address again every five minutes.
+
+`yourturn start` prints the password and the ready-made `iceServers` only on a terminal. When its output is collected (a service journal, `docker logs`, a file), it leaves them out and says so: what is printed there is kept, and a password should not be. `yourturn info` shows them at any time; `--show-password` prints them all the same.
 
 **Windows note:** `YourTURN.exe` is a windowed program, so a terminal does not wait for it to finish. For scripts, services and terminals use **`yourturn-cli-windows-amd64.exe`** (or `-arm64`; `yourturn-cli.exe` in the zip) — identical features, but a regular console program.
 
@@ -269,6 +278,8 @@ function turnCredentials(secret, userId, ttlSeconds = 3600) {
 
 Or from the command line: `yourturn credentials --ttl 12h --user bob`.
 
+A session opened with such credentials ends when they expire, however often it is refreshed: give them the lifetime of the longest call you expect. Use a long random secret (16 characters or more); whoever knows it can make credentials at will.
+
 ## Several users
 
 Besides the main username and password you can add any number of users, so that every device or person has a password of their own. In the app: *Settings → Authentication → More users*. On the command line: `--user NAME:PASSWORD` (repeatable). In the settings file:
@@ -304,9 +315,11 @@ The API is plain HTTP and never shows a password:
 | `GET /status` | version, uptime, addresses, counters (JSON) |
 | `GET /sessions` | the open sessions (JSON) |
 | `POST /sessions/<id>/disconnect` | ends one |
-| `GET /metrics` | the counters in Prometheus text format (`yourturn_sessions`, `yourturn_relayed_bytes_total`, `yourturn_tcp_connections`, …) |
+| `GET /metrics` | the counters in Prometheus text format (`yourturn_sessions`, `yourturn_relayed_bytes_total`, `yourturn_tcp_connections`, `yourturn_refused_sessions_total`, `yourturn_failed_logins_total`, …) |
 
-It is off by default. On `127.0.0.1` it needs no token; on any other address it requires one (`--api-token`, sent as `Authorization: Bearer <token>`). Requests from web pages are refused.
+It is off by default. On `127.0.0.1` it needs no token; on any other address it requires one of at least 16 characters (`--api-token`, sent as `Authorization: Bearer <token>`). Requests from web pages are refused.
+
+The API speaks plain HTTP: away from `127.0.0.1` its token travels unencrypted. Keep it on `127.0.0.1` and reach it through an SSH tunnel or a reverse proxy with TLS, unless the network in between is yours.
 
 ## What the relay may reach
 
@@ -316,7 +329,54 @@ Whoever has the password can send UDP packets through the relay. So that this is
 - **allow**: local addresses are reachable from a public relay too. Needed when a device on the server's own network takes part in a connection without using the relay itself.
 - **deny**: never.
 
-This computer itself (`127.0.0.1`), link-local addresses (which include cloud metadata services) and multicast are never reachable. Two devices that both use the same server always reach each other: their packets are handed over inside the server, so a public relay address does not depend on the router sending packets back to where they came from.
+Some addresses are not reachable whatever `lan_peers` says:
+
+- **This computer itself**: `127.0.0.1`, and from a relay with a public address also the computer's own addresses on every network it is on. Packets that never leave the computer pass no firewall, so anything listening there would be open to everybody with the password.
+- Link-local addresses (which include cloud metadata services), multicast and broadcast.
+
+Two devices that both use the same server always reach each other: their packets are handed over inside the server, so a public relay address does not depend on the router sending packets back to where they came from.
+
+### Allowed and denied peers
+
+Two lists refine all of this, like coturn's `allowed-peer-ip` and `denied-peer-ip`. In the settings file:
+
+```toml
+allowed_peers = ["192.168.7.0/24", "203.0.113.9:10000-20000"]
+denied_peers  = ["198.51.100.0/24", "[2001:db8:bad::/48]"]
+```
+
+On the command line: `--allow-peer` and `--deny-peer` (repeatable). In the app: *Settings → Network → Always reachable / Never reachable*.
+
+An entry is one address or a network, optionally with a port or a port range: `192.0.2.7`, `10.0.0.0/8`, `192.0.2.7:5000`, `192.0.2.0/24:10000-20000`, `[2001:db8::1]:443`, `[2001:db8::/32]`.
+
+- What is **allowed** is reachable whatever the other rules say: the local network, this computer's own addresses, even `127.0.0.1`. This is how a media server on the same machine as the relay stays reachable: list its address with its media ports, not the whole machine.
+- What is **denied** is never reachable, unless it is also allowed.
+- Everything else follows the rules above.
+
+Both lists apply in both directions, and packets they stop are counted (`blocked_packets`).
+
+## Protection and limits
+
+A TURN server is reachable by everybody, and whoever has a password can open relays. These limits keep both from getting out of hand. All of them have working defaults; the settings are for servers that need other numbers.
+
+| Setting | Default | What it limits |
+|---|---|---|
+| `max_sessions` | `0` = automatic | Relay sessions at a time. Automatic means 5000, or fewer where the system allows the server fewer open files (each session and each TCP connection is one). The server raises that limit at start as far as it may. |
+| `max_sessions_per_ip` | `256` | Sessions of one client address (an IPv6 /64 counts as one). A browser opens a few per call, so this is on the order of 50 people calling from behind one address. `0` = no limit. |
+| `max_sessions_per_user` | `0` = no limit | Sessions of one user. Useful when every user is one device. |
+| `max_failed_logins` | `30` | Failed logins one address may make within a minute. After that, logins from it are ignored for a minute; the next time for two, then four, up to 15. Sessions that are open carry on. `0` = never. |
+
+A session that is refused gets a proper answer (*486 Allocation Quota Reached* or *508 Insufficient Capacity*), a line in the log (not more than two a minute) and a place in the counters.
+
+Without any setting:
+
+- Requests without a password cost the server nothing it keeps, and one address gets at most 200 answers to them per second, so the server is of no use for flooding somebody else.
+- A wrong password is logged with its address, and counted (`failed_logins`).
+- One session holds at most 256 permissions and 256 channels.
+- A connection over TCP or TLS that does nothing is closed after 20 seconds; one address can hold 16 of them.
+- At start the log names passwords shorter than 8 characters and a shared secret shorter than 16.
+
+Use a password that is hard to guess: the pause slows guessing down to a few hundred tries a day per address, which a short or common password does not survive for long. The generated one (20 random characters) does.
 
 ## Running as a Linux service
 
@@ -343,7 +403,8 @@ The image holds nothing but the static program (amd64, arm64, armv7):
 ```sh
 docker run -d --name yourturn --restart unless-stopped --network host \
   -v yourturn:/data -e YOURTURN_PUBLIC_IP=public ghcr.io/iprodev/yourturn
-docker logs yourturn        # address, username and password
+docker exec yourturn /yourturn info    # address, username and password
+docker logs yourturn                   # the log (the password is not printed there)
 ```
 
 `--network host` is the simplest way to run a TURN server in a container, because relaying uses many UDP ports. Without it, publish the ports yourself and tell the server its outside address:
@@ -366,6 +427,8 @@ Settings are stored as TOML and shared by the app and the CLI (`yourturn config 
 | Windows | `%APPDATA%\iprodev\YourTURN\config\config.toml` |
 | macOS | `~/Library/Application Support/dev.iprodev.YourTURN/config.toml` |
 | Linux | `~/.config/yourturn/config.toml` |
+
+The command line reads the file strictly: a setting it does not know (usually a known one misspelled) or a value that makes no sense is an error that names the line, and the server does not start. The file is never replaced. The apps, where nobody can fix a file first, keep every setting they can use, say in the log what they could not, and leave a copy of the file as it was next to it (`config.toml.bak`). The desktop app saves a moment after each change.
 
 ## Building from source
 
@@ -418,9 +481,9 @@ Pushing a version tag builds every platform and attaches the files to a GitHub R
 
 ```sh
 # 1. bump `version` in Cargo.toml and update CHANGELOG.md, then:
-git commit -am "Release v0.4.0"
-git tag v0.4.0
-git push origin main v0.4.0
+git commit -am "Release v0.5.0"
+git tag v0.5.0
+git push origin main v0.5.0
 ```
 
 The Android APK is signed with your key when these repository secrets exist: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (see the Persian guide for creating them). Without them the APK is signed with a temporary key, which installs fine but cannot update an earlier install. The crate is only published when the tag and the `version` in `Cargo.toml` agree (a version on crates.io can never be replaced); the first push of the container image creates a private package, which you make public once under *Packages* on GitHub.
@@ -438,7 +501,9 @@ src/
   gui/               desktop app (egui/eframe): screens, theme, widgets, tray
   controller.rs      runs the server for the GUI and Android, follows network changes
   server.rs          TURN server lifecycle: listeners, start, stop
-  relay.rs           relay sockets and sessions: counters, where they may send, disconnecting
+  engine/            the TURN protocol engine (from the `turn` crate of webrtc-rs, MIT): requests,
+                     allocations, signed nonces, login pauses, answer limits
+  relay.rs           relay sockets and sessions: quotas, counters, where they may send, disconnecting
   stream.rs          TURN over TCP and TLS, connection limits
   api.rs             local API: sessions, disconnect, Prometheus metrics
   auth.rs            static + time-limited credentials
@@ -447,7 +512,8 @@ src/
   info.rs            connection URLs, iceServers JSON, JS snippet
   yourfile.rs        yourfile.here setup links and QR codes
   logging.rs         in-memory log for the GUI, stderr for the CLI, a file per day for servers
-tests/server.rs      end-to-end tests (UDP/TCP/TLS relaying, sessions, users, API, restarts, network changes)
+tests/server.rs      end-to-end tests (UDP/TCP/TLS relaying, sessions, users, peer lists, API, restarts, network changes)
+tests/protection.rs  the server under pressure: floods, password guessing, quotas, expiring credentials
 android/
   native/            Rust JNI bridge (libyourturn_android.so)
   app/               Kotlin + Jetpack Compose app, foreground service
@@ -463,7 +529,10 @@ Dockerfile           container image of the command-line server
 - IPv4 relays are announced by default; IPv6 works when you listen on an IPv6 address.
 - Serving several networks at once works with automatic addresses. With a Public IP set (a server behind a router), everybody gets that one address, because a router in between hides which network a client is on. A device on the server's own network then reaches the server only if the router can send packets back in ("hairpin").
 - **Disconnect** ends a session; it does not keep the device out. Users are changed in the settings, with the server off.
+- The local API has no TLS of its own (see [Sessions and the local API](#sessions-and-the-local-api)).
+- Limits and pauses count per client address. Many people behind one address (a company, a mobile carrier) share them; raise `max_sessions_per_ip` for such users. Where the server sees *every* client under one address (some proxy and container network setups), also set `max_failed_logins = 0`, or one device with a wrong password pauses everybody.
+- A device that shares its address with a flood of requests may need a few tries over UDP before it is answered (the server sends one address at most 200 answers per second to requests without a password). TCP and TLS, and sessions that are open, are not affected.
 
 ## License
 
-[MIT](LICENSE) © 2026 Hemin Chawroka Yekshava. The Inter font is used under the [SIL Open Font License](assets/fonts/OFL.txt).
+[MIT](LICENSE) © 2026 Hemin Chawroka Yekshava. The TURN protocol engine in `src/engine` is derived from the [`turn`](https://crates.io/crates/turn) crate, © 2021 WebRTC.rs, under the [MIT license](src/engine/LICENSE-MIT). The Inter font is used under the [SIL Open Font License](assets/fonts/OFL.txt).

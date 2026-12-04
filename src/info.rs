@@ -239,6 +239,16 @@ impl ServerInfo {
 
     /// Multi-line, human-readable summary (CLI output and "Copy all").
     pub fn summary(&self) -> String {
+        self.summary_with(&self.password)
+    }
+
+    /// The summary for places that keep what is printed there (the journal
+    /// of a service, the log of a container): without the password.
+    pub fn summary_without_password(&self) -> String {
+        self.summary_with("(not shown here)")
+    }
+
+    fn summary_with(&self, password: &str) -> String {
         let mut out = String::new();
         let row = |out: &mut String, k: &str, v: &str| out.push_str(&format!("  {k:<11} {v}\n"));
         row(
@@ -286,7 +296,7 @@ impl ServerInfo {
         }
         row(&mut out, "STUN URL", &self.stun_url());
         row(&mut out, "Username", &self.username);
-        row(&mut out, "Password", &self.password);
+        row(&mut out, "Password", password);
         row(&mut out, "Realm", &self.realm);
         if self.shared_secret_enabled {
             row(
