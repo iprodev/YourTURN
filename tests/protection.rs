@@ -130,6 +130,9 @@ struct Raw {
     username: String,
     password: String,
     nonce: String,
+    /// Sends a request again while no answer comes, as real clients do
+    /// over UDP. Off where a test counts what the server saw.
+    patient: bool,
 }
 
 impl Raw {
@@ -144,6 +147,7 @@ impl Raw {
             username: username.into(),
             password: password.into(),
             nonce: String::new(),
+            patient: false,
         }
     }
 
@@ -160,25 +164,39 @@ impl Raw {
             self.nonce.as_str(),
         ));
         let message = request(method, attrs, login);
-        self.socket
-            .send_to(&message.raw, self.server)
-            .await
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(3);
         let mut buf = [0u8; 2048];
         loop {
-            let left = deadline.checked_duration_since(Instant::now())?;
-            let (n, _) = tokio::time::timeout(left, self.socket.recv_from(&mut buf))
+            self.socket
+                .send_to(&message.raw, self.server)
                 .await
-                .ok()?
                 .unwrap();
-            // Not relayed data, and not the late answer to something else.
-            if buf[0] >> 6 != 0 {
-                continue;
+            // A packet may get lost, above all while the server is being
+            // flooded: a patient client asks again.
+            let again = if self.patient {
+                (Instant::now() + Duration::from_millis(200)).min(deadline)
+            } else {
+                deadline
+            };
+            while let Some(left) = again.checked_duration_since(Instant::now()) {
+                let Ok(received) =
+                    tokio::time::timeout(left, self.socket.recv_from(&mut buf)).await
+                else {
+                    break;
+                };
+                let (n, _) = received.unwrap();
+                // Not relayed data, and not the late answer to something
+                // else.
+                if buf[0] >> 6 != 0 {
+                    continue;
+                }
+                let answer = decode(&buf[..n]);
+                if answer.transaction_id == message.transaction_id {
+                    return Some(answer);
+                }
             }
-            let answer = decode(&buf[..n]);
-            if answer.transaction_id == message.transaction_id {
-                return Some(answer);
+            if Instant::now() >= deadline {
+                return None;
             }
         }
     }
@@ -282,6 +300,7 @@ async fn a_flood_of_requests_from_strangers_is_shrugged_off() {
     let user = async {
         if cfg!(target_os = "linux") {
             let mut c = Raw::new(addr, "alice", "wonderland").await;
+            c.patient = true;
             assert_eq!(c.login().await, 0, "during the flood");
         }
     };
